@@ -143,7 +143,16 @@ class Area(PanelEntity):
 
 class Point(PanelEntity):
     def __init__(self, name: str | None = None, status: int = POINT_STATUS.UNKNOWN):
+        self._bypassed = False
         PanelEntity.__init__(self, name, status)
+
+    def is_bypassed(self) -> bool:
+        return self._bypassed
+
+    def _set_bypassed(self, bypassed: bool) -> None:
+        if self._bypassed != bypassed:
+            self._bypassed = bypassed
+            self.status_observer._notify()
 
     def is_open(self) -> bool:
         return self.status in POINT_STATUS.OPEN
@@ -152,10 +161,12 @@ class Point(PanelEntity):
         return self.status == POINT_STATUS.NORMAL
 
     def reset(self) -> None:
+        self._bypassed = False
         self.status = POINT_STATUS.UNKNOWN
 
     def __repr__(self) -> str:
-        return f"{self.name}: {POINT_STATUS.TEXT[self.status]}"
+        bypassed = " [Bypassed]" if self._bypassed else ""
+        return f"{self.name}: {POINT_STATUS.TEXT[self.status]}{bypassed}"
 
 
 class Door(PanelEntity):
@@ -231,7 +242,11 @@ class Panel:
         self._partial_arming_id = (AREA_ARMING_STATUS.PERIMETER_DELAY, AREA_ARMING_STATUS.PERIMETER_INSTANT)
         self._all_arming_id = (AREA_ARMING_STATUS.MASTER_DELAY, AREA_ARMING_STATUS.MASTER_INSTANT)
         self._supports_serial = False
+        self._supports_panic_alarm = False
         self._supports_door = False
+        self._supports_bypass = False
+        self._bypassed_points_supported_format = 0
+        self._bypassed_points_errored = False
         self._set_subscription_supported_format = 0
         self._area_text_supported_format = 0
         self._output_text_supported_format = 0
@@ -293,6 +308,25 @@ class Panel:
 
     def is_part_arm_instant_supported(self) -> bool:
         return self.model.family in (PANEL_FAMILY.B_SERIES, PANEL_FAMILY.G_SERIES, PANEL_FAMILY.GV4)
+
+    def is_panic_alarm_supported(self) -> bool:
+        # Set Panic Alarm requires a user logged in via Login Remote User,
+        # which we only do when a user/installer code is in use (Solution and AMAX).
+        return self._supports_panic_alarm and bool(self._installer_or_user_code)
+
+    async def panic_alarm(self) -> None:
+        if not self.is_panic_alarm_supported():
+            raise NotImplementedError("Panic alarm is not supported by this panel.")
+        await self._send_command(CMD.SET_PANIC_ALARM, bytearray([0x01]))
+
+    def is_bypass_supported(self) -> bool:
+        return self._supports_bypass
+
+    async def point_bypass(self, point_id: int) -> None:
+        await self._set_point_bypass(CMD.BYPASS_POINTS, point_id)
+
+    async def point_unbypass(self, point_id: int) -> None:
+        await self._set_point_bypass(CMD.UNBYPASS_POINTS, point_id)
 
     async def set_output_active(self, output_id: int) -> None:
         await self._set_output_state(output_id, OUTPUT_STATUS.ACTIVE)
@@ -390,6 +424,7 @@ class Panel:
     async def _load_status(self) -> None:
         await self._load_entity_status(CMD.AREA_STATUS, self.areas)
         await self._load_entity_status(CMD.POINT_STATUS, self.points)
+        await self._load_bypassed_points()
         await self._load_output_status()
         await self._load_alarm_status()
         await self._load_history()
@@ -564,6 +599,12 @@ class Panel:
         self._supports_status = bool(bitmask[5] & 0x08)
         self._supports_subscriptions = bool(bitmask[0] & 0x40)
         self._supports_door = bool(bitmask[8] & 0x40)
+        self._supports_panic_alarm = bool(bitmask[28] & 0x10)
+        # Both Bypass Points (0x3A) and Unbypass Points (0x3B) are required.
+        self._supports_bypass = (bitmask[10] & 0x03) == 0x03
+        self._bypassed_points_supported_format = _supported_format(
+            bitmask[23], [(0x01, 3)]
+        ) or _supported_format(bitmask[10], [(0x08, 1)])
         self._door_text_supported_format = _supported_format(bitmask[8], [(0x10, 1)])
         self._area_text_supported_format = _supported_format(bitmask[7], [(0x08, 3), (0x20, 1)])
         self._output_text_supported_format = _supported_format(bitmask[9], [(0x10, 3), (0x40, 1)])
@@ -783,6 +824,42 @@ class Panel:
                     entities[response[0]].status = response[1]
                 response = response[id_size + 1 :]
 
+    async def _load_bypassed_points(self) -> None:
+        format = self._bypassed_points_supported_format
+        if not format or not self.points:
+            return
+        bypassed: set[int] = set()
+        start = 0
+        try:
+            while True:
+                # CF1 returns at most 99 points with no way to page; CF3 pages
+                # with a trailing "more points" status word.
+                request = bytearray([0x03]) + start.to_bytes(2, "big") if format == 3 else bytearray()
+                data = await self._send_command(CMD.REQUEST_BYPASSED_POINTS, request)
+                more = False
+                if format == 3 and len(data) >= 2:
+                    more = BE_INT.int16(data, len(data) - 2) == 1
+                    data = data[:-2]
+                ids = [BE_INT.int16(data, i) for i in range(0, len(data) - 1, 2)]
+                bypassed.update(ids)
+                if not more or not ids:
+                    break
+                start = ids[-1] + 1
+        except NackError:
+            if not self._bypassed_points_errored:
+                LOG.warning("Failed to load bypassed points; ensure your user has authority to bypass points.")
+                self._bypassed_points_errored = True
+            return
+        for id, point in self.points.items():
+            point._set_bypassed(id in bypassed)
+
+    async def _set_point_bypass(self, cmd: int, point_id: int) -> None:
+        if not self._supports_bypass:
+            raise NotImplementedError("Point bypass is not supported by this panel.")
+        await self._send_command(cmd, point_id.to_bytes(2, "big"))
+        # The panel does not push bypass changes via subscriptions.
+        await self._load_bypassed_points()
+
     async def _load_output_status(self) -> None:
         if not self.outputs:
             return
@@ -899,6 +976,9 @@ class Panel:
         # Since the panel creates history events for most faults
         # we can just update faults when we get a history event.
         asyncio.create_task(self._load_faults())
+        # Bypass changes are not pushed via subscriptions either, but they do
+        # generate history events.
+        asyncio.create_task(self._load_bypassed_points())
 
     def _panel_status_consumer(self, data: bytearray) -> int:
         self._set_panel_faults(BE_INT.int16(data, 1))
