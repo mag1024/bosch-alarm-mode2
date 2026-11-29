@@ -13,11 +13,13 @@ from .const import (
     AREA_READY_STATUS,
     AREA_STATUS,
     CMD,
+    CMD_CAPABILITIES,
     CMD_REQUEST_MAX,
     DOOR_ACTION,
     DOOR_STATUS,
     OUTPUT_STATUS,
     PANEL_FAMILY,
+    PanelFeature,
     PanelModel,
     PANEL_MODELS,
     POINT_ACTION,
@@ -34,13 +36,6 @@ ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 ssl_context.check_hostname = False
 ssl_context.verify_mode = ssl.CERT_NONE
 ssl_context.set_ciphers("DEFAULT")
-
-
-def _supported_format(value: int, masks: list[tuple[int, int]]) -> int:
-    for mask, format in masks:
-        if value & mask:
-            return format
-    return 0
 
 
 class PanelEntity:
@@ -240,7 +235,6 @@ class Panel:
         self.serial_number: int | None = None
         self._faults_bitmap = 0
         self._history = History()
-        self._history_cmd: int = CMD.REQUEST_RAW_HISTORY_EVENTS
         self.areas: dict[int, Area] = {}
         self.points: dict[int, Point] = {}
         self.outputs: dict[int, Output] = {}
@@ -249,18 +243,13 @@ class Panel:
         self._partial_arming_id = (AREA_ARMING_STATUS.PERIMETER_DELAY, AREA_ARMING_STATUS.PERIMETER_INSTANT)
         self._all_arming_id = (AREA_ARMING_STATUS.MASTER_DELAY, AREA_ARMING_STATUS.MASTER_INSTANT)
         self._bypass_actions: tuple[int, ...] = (POINT_ACTION.BYPASS,)
-        self._supports_serial = False
-        self._supports_panic_alarm = False
-        self._supports_door = False
-        self._supports_bypass = False
-        self._bypassed_points_supported_format = 0
-        self._supports_allowed_point_actions = False
-        self._set_subscription_supported_format = 0
-        self._area_text_supported_format = 0
-        self._output_text_supported_format = 0
-        self._point_text_supported_format = 0
-        self._door_text_supported_format = 0
-        self._alarm_summary_supported_format = 0
+        self._cmd_formats: dict[int, int] = {}
+
+    def _supports(self, *cmds: int) -> bool:
+        return all(cmd in self._cmd_formats for cmd in cmds)
+
+    def _cmd_format(self, cmd: int) -> int:
+        return self._cmd_formats.get(cmd, 0)
 
     LOAD_EXTENDED_INFO = 1 << 0
     LOAD_ENTITIES = 1 << 1
@@ -282,7 +271,7 @@ class Panel:
             await self._load_doors()
         if load_selector & self.LOAD_STATUS:
             await self._load_status()
-            if self._set_subscription_supported_format:
+            if self._supports(CMD.SET_SUBSCRIPTION):
                 await self._subscribe()
             else:
                 loop = asyncio.get_running_loop()
@@ -314,19 +303,31 @@ class Panel:
     async def area_arm_all(self, area_id: int, delay: bool = True) -> None:
         await self._area_arm(area_id, self._get_arming_id(delay, *self._all_arming_id))
 
-    def is_part_arm_instant_supported(self) -> bool:
-        return self.model.family in (PANEL_FAMILY.B_SERIES, PANEL_FAMILY.G_SERIES, PANEL_FAMILY.GV4)
-
-    def is_panic_alarm_supported(self) -> bool:
+    @property
+    def supported_features(self) -> PanelFeature:
+        features = PanelFeature.NONE
+        if self.model and self.model.family in (
+            PANEL_FAMILY.B_SERIES,
+            PANEL_FAMILY.G_SERIES,
+            PANEL_FAMILY.GV4,
+        ):
+            features |= PanelFeature.PART_ARM_INSTANT
         # Set Panic Alarm requires a user logged in via Login Remote User,
         # which we only do when a user/installer code is in use (Solution and AMAX).
-        return self._supports_panic_alarm and bool(self._installer_or_user_code)
+        if self._supports(CMD.SET_PANIC_ALARM) and self._installer_or_user_code:
+            features |= PanelFeature.PANIC_ALARM
+        if self._supports(CMD.BYPASS_POINTS, CMD.UNBYPASS_POINTS) and any(
+            p.is_bypassable() for p in self.points.values()
+        ):
+            features |= PanelFeature.POINT_BYPASS
+        return features
+
+    def is_part_arm_instant_supported(self) -> bool:
+        """Deprecated: check PanelFeature.PART_ARM_INSTANT in self.supported_features."""
+        return PanelFeature.PART_ARM_INSTANT in self.supported_features
 
     async def panic_alarm(self) -> None:
         await self._send_command(CMD.SET_PANIC_ALARM, b"\x01")
-
-    def is_bypass_supported(self) -> bool:
-        return self._supports_bypass and any(p.is_bypassable() for p in self.points.values())
 
     async def point_bypass(self, point_id: int) -> None:
         await self._set_point_bypass(CMD.BYPASS_POINTS, point_id)
@@ -435,13 +436,18 @@ class Panel:
         await self._load_alarm_status()
         await self._load_history()
         await self._load_faults()
-        if self._supports_door:
+        if self._supports(CMD.DOOR_STATUS):
             await self._load_entity_status(CMD.DOOR_STATUS, self.doors, 1)
 
     async def _load_history(self) -> None:
         # Don't retrieve history when in any state that isn't disarmed, as panels do not support this.
         if not all(area.is_disarmed() for area in self.areas.values()):
             return
+        history_cmd = (
+            CMD.REQUEST_RAW_HISTORY_EVENTS_EXT
+            if self._supports(CMD.REQUEST_RAW_HISTORY_EVENTS_EXT)
+            else CMD.REQUEST_RAW_HISTORY_EVENTS
+        )
         try:
             start_size = len(self.events)
             start_t = time.perf_counter()
@@ -449,7 +455,7 @@ class Panel:
             while event_id is not None:
                 request = bytearray(b"\xff")
                 request.extend(event_id.to_bytes(4, "big"))
-                data = await self._send_command(self._history_cmd, request)
+                data = await self._send_command(history_cmd, request)
                 self._last_msg = datetime.now()
                 if event_id := self._history.parse_polled_events(data):
                     self.history_observer._notify()
@@ -602,32 +608,12 @@ class Panel:
         # at that point can revisit this.
         # if bitmask[0] & 0x10:
         #     self._connection.protocol = PROTOCOL.EXTENDED
-        self._supports_serial = bool(bitmask[13] & 0x04)
-        self._supports_status = bool(bitmask[5] & 0x08)
-        self._supports_subscriptions = bool(bitmask[0] & 0x40)
-        self._supports_door = bool(bitmask[8] & 0x40)
-        self._supports_panic_alarm = bool(bitmask[28] & 0x10)
-        # Both Bypass Points (0x3A) and Unbypass Points (0x3B) are required.
-        self._supports_bypass = (bitmask[10] & 0x03) == 0x03
-        self._supports_allowed_point_actions = bool(bitmask[3] & 0x40)
-        self._bypassed_points_supported_format = _supported_format(
-            bitmask[23], [(0x01, 3)]
-        ) or _supported_format(bitmask[10], [(0x08, 1)])
-        self._door_text_supported_format = _supported_format(bitmask[8], [(0x10, 1)])
-        self._area_text_supported_format = _supported_format(bitmask[7], [(0x08, 3), (0x20, 1)])
-        self._output_text_supported_format = _supported_format(bitmask[9], [(0x10, 3), (0x40, 1)])
-        self._point_text_supported_format = _supported_format(bitmask[11], [(0x20, 3), (0x80, 1)])
-        self._alarm_summary_supported_format = _supported_format(bitmask[2], [(0x10, 2), (0x20, 1)])
-        self._set_subscription_supported_format = max(
-            _supported_format(bitmask[24], [(0x40, 2)]),
-            _supported_format(bitmask[16], [(0x20, 1)]),
-        )
+        self._cmd_formats = {
+            cmd: fmt
+            for cmd, specs in CMD_CAPABILITIES.items()
+            if (fmt := next((f for byte, mask, f in specs if bitmask[byte] & mask), 0))
+        }
         self._history.init_for_panel(self.model.family)
-        self._history_cmd = (
-            CMD.REQUEST_RAW_HISTORY_EVENTS_EXT
-            if bitmask[16] & 0x02
-            else CMD.REQUEST_RAW_HISTORY_EVENTS
-        )
 
     async def set_panel_date(self, date: datetime) -> None:
         year = date.year
@@ -644,10 +630,10 @@ class Panel:
         return datetime(data[2] + 2000, data[0], data[1], data[3], data[4])
 
     async def _extended_info(self) -> None:
-        if self._supports_serial:  # supports serial read
+        if self._supports(CMD.PRODUCT_SERIAL):
             data = await self._send_command(CMD.PRODUCT_SERIAL, b"\x00\x00")
             self.serial_number = int.from_bytes(data[0:6], "big")
-        if self._supports_status:
+        if self._supports(CMD.REQUEST_PANEL_SYSTEM_STATUS):
             data = await self._send_command(CMD.REQUEST_PANEL_SYSTEM_STATUS)
             version = data[0]
             revision = int.from_bytes(data[1:2], "big")
@@ -666,7 +652,7 @@ class Panel:
         return [mask for mask in ALARM_PANEL_FAULTS.TEXT if self._faults_bitmap & mask]
 
     async def _load_faults(self) -> None:
-        if self._supports_status:
+        if self._supports(CMD.REQUEST_PANEL_SYSTEM_STATUS):
             data = await self._send_command(CMD.REQUEST_PANEL_SYSTEM_STATUS)
             self._set_panel_faults(BE_INT.int16(data, 5))
 
@@ -674,7 +660,6 @@ class Panel:
         names = await self._load_names(
             CMD.OUTPUT_TEXT,
             CMD.REQUEST_CONFIGURED_OUTPUTS,
-            self._output_text_supported_format,
             "OUTPUT",
             1,
         )
@@ -684,7 +669,6 @@ class Panel:
         names = await self._load_names(
             CMD.AREA_TEXT,
             CMD.REQUEST_CONFIGURED_AREAS,
-            self._area_text_supported_format,
             "AREA",
         )
         self.areas = {id: Area(name) for id, name in names.items()}
@@ -693,16 +677,15 @@ class Panel:
         names = await self._load_names(
             CMD.POINT_TEXT,
             CMD.REQUEST_CONFIGURED_POINTS,
-            self._point_text_supported_format,
             "POINT",
         )
         self.points = {id: Point(name) for id, name in names.items()}
         await self._load_bypassable_points()
 
     async def _load_bypassable_points(self) -> None:
-        if not self._supports_bypass:
+        if not self._supports(CMD.BYPASS_POINTS, CMD.UNBYPASS_POINTS):
             return
-        if not self._supports_allowed_point_actions:
+        if not self._supports(CMD.REQUEST_ALLOWED_POINTS_FOR_POINT_ACTION):
             # Can't ask the panel, so assume every point can be bypassed.
             bypassable = set(self.points)
         else:
@@ -720,12 +703,11 @@ class Panel:
             point._bypassable = id in bypassable
 
     async def _load_doors(self) -> None:
-        if not self._supports_door:
+        if not self._supports(CMD.DOOR_STATUS):
             return
         names = await self._load_names(
             CMD.DOOR_TEXT,
             CMD.REQUEST_CONFIGURED_DOORS,
-            self._door_text_supported_format,
             "DOOR",
             1,
         )
@@ -775,9 +757,10 @@ class Panel:
         return ids
 
     async def _load_names(
-        self, name_cmd: int, config_cmd: int, supported_format: int, type: str, id_size: int = 2
+        self, name_cmd: int, config_cmd: int, type: str, id_size: int = 2
     ) -> dict[int, str]:
         enabled_ids = await self._load_entity_set(config_cmd)
+        supported_format = self._cmd_format(name_cmd)
 
         if supported_format == 3:
             return await self._load_names_cf03(name_cmd, enabled_ids)
@@ -819,11 +802,12 @@ class Panel:
             response_detail = response_detail[5:]
 
     async def _load_alarm_status(self) -> None:
-        if not self._alarm_summary_supported_format:
+        fmt = self._cmd_format(CMD.ALARM_MEMORY_SUMMARY)
+        if not fmt:
             return
 
-        format = bytearray([0x02] if self._alarm_summary_supported_format == 2 else [])
-        data = await self._send_command(CMD.ALARM_MEMORY_SUMMARY, format)
+        request = bytearray([0x02] if fmt == 2 else [])
+        data = await self._send_command(CMD.ALARM_MEMORY_SUMMARY, request)
         for priority in ALARM_MEMORY_PRIORITIES.TEXT.keys():
             i = (priority - 1) * 2
             count = BE_INT.int16(data, i)
@@ -858,8 +842,8 @@ class Panel:
                 response = response[id_size + 1 :]
 
     async def _load_bypassed_points(self) -> None:
-        format = self._bypassed_points_supported_format
-        if not format or not self.points:
+        fmt = self._cmd_format(CMD.REQUEST_BYPASSED_POINTS)
+        if not fmt or not self.points:
             return
         bypassed: set[int] = set()
         start = 0
@@ -867,10 +851,10 @@ class Panel:
             while True:
                 # CF1 returns at most 99 points with no way to page; CF3 pages
                 # with a trailing "more points" status word.
-                request = b"\x03" + start.to_bytes(2, "big") if format == 3 else b""
+                request = b"\x03" + start.to_bytes(2, "big") if fmt == 3 else b""
                 data = await self._send_command(CMD.REQUEST_BYPASSED_POINTS, request)
-                more = format == 3 and data[-2:] == b"\x00\x01"
-                if format == 3:
+                more = fmt == 3 and data[-2:] == b"\x00\x01"
+                if fmt == 3:
                     data = data[:-2]
                 ids = [BE_INT.int16(data, i) for i in range(0, len(data) - 1, 2)]
                 bypassed.update(ids)
@@ -881,7 +865,7 @@ class Panel:
             LOG.warning(
                 "Failed to load bypassed points; ensure your user has authority to bypass points."
             )
-            self._bypassed_points_supported_format = 0
+            self._cmd_formats.pop(CMD.REQUEST_BYPASSED_POINTS, None)
             return
         for id, point in self.points.items():
             point._set_bypassed(id in bypassed)
@@ -919,7 +903,8 @@ class Panel:
     async def _subscribe(self) -> None:
         IGNORE = b"\x00"
         SUBSCRIBE = b"\x01"
-        data = bytearray([self._set_subscription_supported_format])  # format
+        fmt = self._cmd_format(CMD.SET_SUBSCRIPTION)
+        data = bytearray([fmt])  # format
         data += SUBSCRIBE  # confidence / heartbeat
         data += SUBSCRIBE  # event mem
         data += SUBSCRIBE  # event log
@@ -930,7 +915,7 @@ class Panel:
         data += SUBSCRIBE  # point status
         data += SUBSCRIBE  # door status
         data += IGNORE  # walk test state (unused)
-        if self._set_subscription_supported_format == 2:
+        if fmt == 2:
             data += SUBSCRIBE  # panel system status
             data += IGNORE  # wireless learn mode state (unused)
         await self._send_command(CMD.SET_SUBSCRIPTION, data)

@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, Flag, auto
 
 
 ERROR = {
@@ -55,6 +55,13 @@ class PANEL_FAMILY(Enum):
     GV4 = "GV4"
     B_SERIES = "B_SERIES"
     G_SERIES = "G_SERIES"
+
+
+class PanelFeature(Flag):
+    NONE = 0
+    PART_ARM_INSTANT = auto()
+    PANIC_ALARM = auto()
+    POINT_BYPASS = auto()
 
 @dataclass(frozen=True) 
 class PanelModel:
@@ -311,6 +318,26 @@ CMD_REQUEST_MAX = {
     CMD.DOOR_STATUS: 32,
     CMD.OUTPUT_STATUS: 600,
     CMD.POINT_STATUS: 66,
+}
+
+# Section 13.2 of the protocol spec: WHAT_ARE_YOU command capability bitmask.
+# Maps CMD -> ((byte_index, bit_mask, format_version), ...), highest format first.
+CMD_CAPABILITIES: dict[int, tuple[tuple[int, int, int], ...]] = {
+    CMD.ALARM_MEMORY_SUMMARY: ((2, 0x10, 2), (2, 0x20, 1)),
+    CMD.REQUEST_ALLOWED_POINTS_FOR_POINT_ACTION: ((3, 0x40, 1),),
+    CMD.REQUEST_PANEL_SYSTEM_STATUS: ((5, 0x08, 1),),
+    CMD.AREA_TEXT: ((7, 0x08, 3), (7, 0x20, 1)),
+    CMD.DOOR_STATUS: ((8, 0x40, 1),),
+    CMD.DOOR_TEXT: ((8, 0x10, 1),),
+    CMD.OUTPUT_TEXT: ((9, 0x10, 3), (9, 0x40, 1)),
+    CMD.BYPASS_POINTS: ((10, 0x02, 1),),
+    CMD.UNBYPASS_POINTS: ((10, 0x01, 1),),
+    CMD.POINT_TEXT: ((11, 0x20, 3), (11, 0x80, 1)),
+    CMD.PRODUCT_SERIAL: ((13, 0x04, 1),),
+    CMD.REQUEST_RAW_HISTORY_EVENTS_EXT: ((16, 0x02, 1),),
+    CMD.REQUEST_BYPASSED_POINTS: ((23, 0x01, 3), (10, 0x08, 1)),
+    CMD.SET_SUBSCRIPTION: ((24, 0x40, 2), (16, 0x20, 1)),
+    CMD.SET_PANIC_ALARM: ((28, 0x10, 1),),
 }
 
 
