@@ -30,7 +30,7 @@ panel = Panel(
 )
 try:
     start_t = time.perf_counter()
-    loop.run_until_complete(panel.connect())
+    loop.run_until_complete(panel.connect(Panel.LOAD_ALL | Panel.LOAD_HISTORY))
     panel.print()
     LOG.info("Initial connection complete in %.2fs" % (time.perf_counter() - start_t))
     loop.run_forever()
