@@ -209,10 +209,8 @@ class ALARM_MEMORY_PRIORITIES:
     GAS_ALARM = 0x09
     FIRE_ALARM = 0x0A
 
-    PRIORITY_ALARMS = [0x07, 0x09, 0x0A]
-    # Alarms that trigger an area regardless of its arming state, e.g. a panic
-    # raised while disarmed.
-    ALWAYS_TRIGGERED_ALARMS = [0x08]
+    ARMED_ALARMS = frozenset({BURGLARY_ALARM})
+    UNCONDITIONAL_ALARMS = frozenset({PERSONAL_EMERGENCY, GAS_ALARM, FIRE_ALARM})
     
     TEXT = {
         BURGLARY_TROUBLE: "Burglary Trouble",
@@ -318,10 +316,8 @@ CMD_REQUEST_MAX = {
 
 class POINT_ACTION:
     BYPASS = 0x12
-    UNBYPASS = 0x13
     # AMAX and Solution panels report bypass authority as "isolate".
     ISOLATE = 0x54
-    UNISOLATE = 0x55
 
 
 class PROTOCOL:

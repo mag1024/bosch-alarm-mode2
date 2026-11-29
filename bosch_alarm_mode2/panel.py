@@ -124,10 +124,9 @@ class Area(PanelEntity):
         return self.status in AREA_STATUS.ARMED
 
     def is_triggered(self) -> bool:
-        if self._alarms.intersection(ALARM_MEMORY_PRIORITIES.ALWAYS_TRIGGERED_ALARMS):
-            return True
-        return (self.is_armed() or self.is_pending()) and bool(
-            self._alarms.intersection(ALARM_MEMORY_PRIORITIES.PRIORITY_ALARMS)
+        return bool(self._alarms & ALARM_MEMORY_PRIORITIES.UNCONDITIONAL_ALARMS) or (
+            (self.is_armed() or self.is_pending())
+            and bool(self._alarms & ALARM_MEMORY_PRIORITIES.ARMED_ALARMS)
         )
 
     def reset(self) -> None:
@@ -249,12 +248,12 @@ class Panel:
 
         self._partial_arming_id = (AREA_ARMING_STATUS.PERIMETER_DELAY, AREA_ARMING_STATUS.PERIMETER_INSTANT)
         self._all_arming_id = (AREA_ARMING_STATUS.MASTER_DELAY, AREA_ARMING_STATUS.MASTER_INSTANT)
+        self._bypass_actions: tuple[int, ...] = (POINT_ACTION.BYPASS,)
         self._supports_serial = False
         self._supports_panic_alarm = False
         self._supports_door = False
         self._supports_bypass = False
         self._bypassed_points_supported_format = 0
-        self._bypassed_points_errored = False
         self._supports_allowed_point_actions = False
         self._set_subscription_supported_format = 0
         self._area_text_supported_format = 0
@@ -324,9 +323,7 @@ class Panel:
         return self._supports_panic_alarm and bool(self._installer_or_user_code)
 
     async def panic_alarm(self) -> None:
-        if not self.is_panic_alarm_supported():
-            raise NotImplementedError("Panic alarm is not supported by this panel.")
-        await self._send_command(CMD.SET_PANIC_ALARM, bytearray([0x01]))
+        await self._send_command(CMD.SET_PANIC_ALARM, b"\x01")
 
     def is_bypass_supported(self) -> bool:
         return self._supports_bypass and any(p.is_bypassable() for p in self.points.values())
@@ -590,10 +587,11 @@ class Panel:
         if data[13]:
             LOG.warning("busy flag: %d", data[13])
 
-        # Solution and AMAX panels use different arming types from B/G series panels.
+        # Solution and AMAX panels use different arming types and bypass actions from B/G panels.
         if self.model.family in (PANEL_FAMILY.SOLUTION, PANEL_FAMILY.AMAX):
             self._partial_arming_id = (AREA_ARMING_STATUS.STAY1, None)
             self._all_arming_id = (AREA_ARMING_STATUS.AWAY, None)
+            self._bypass_actions = (POINT_ACTION.BYPASS, POINT_ACTION.ISOLATE)
         
         # Section 13.2 of the protocol spec.
         bitmask = data[23:].ljust(33, b"\0")
@@ -708,16 +706,11 @@ class Panel:
             # Can't ask the panel, so assume every point can be bypassed.
             bypassable = set(self.points)
         else:
-            actions = [POINT_ACTION.BYPASS]
-            if self.model.family in (PANEL_FAMILY.SOLUTION, PANEL_FAMILY.AMAX):
-                actions.append(POINT_ACTION.ISOLATE)
             bypassable = set()
-            for action in actions:
+            for action in self._bypass_actions:
                 try:
-                    bypassable.update(
-                        await self._load_entity_set(
-                            CMD.REQUEST_ALLOWED_POINTS_FOR_POINT_ACTION, bytearray([action])
-                        )
+                    bypassable |= await self._load_entity_set(
+                        CMD.REQUEST_ALLOWED_POINTS_FOR_POINT_ACTION, bytes([action])
                     )
                 except NackError:
                     pass
@@ -738,7 +731,7 @@ class Panel:
         )
         self.doors = {id: Door(name) for id, name in names.items()}
 
-    async def _load_names_cf03(self, name_cmd: int, enabled_ids: list[int]) -> dict[int, str]:
+    async def _load_names_cf03(self, name_cmd: int, enabled_ids: set[int]) -> dict[int, str]:
         id = 0
         names = {}
         while True:
@@ -756,10 +749,10 @@ class Panel:
         return names
 
     async def _load_names_cf01(
-        self, name_cmd: int, enabled_ids: list[int], id_size: int = 2
+        self, name_cmd: int, enabled_ids: set[int], id_size: int = 2
     ) -> dict[int, str]:
         names: dict[int, str] = {}
-        for id in enabled_ids:
+        for id in sorted(enabled_ids):
             request = bytearray(id.to_bytes(id_size, "big"))
             request.append(0x00)  # primary language
             data = await self._send_command(name_cmd, request)
@@ -767,16 +760,16 @@ class Panel:
             names[id] = name.decode("utf8")
         return names
 
-    async def _load_entity_set(self, cmd: int, request: bytes = bytearray()) -> list[int]:
+    async def _load_entity_set(self, cmd: int, request: bytes = b"") -> set[int]:
         data = await self._send_command(cmd, request)
-        ids = []
+        ids: set[int] = set()
         index = 0
         while data:
             b = data.pop(0)
             for i in range(8):
                 id = index + (8 - i)
                 if b & 1 != 0:
-                    ids.append(id)
+                    ids.add(id)
                 b >>= 1
             index += 8
         return ids
@@ -793,13 +786,13 @@ class Panel:
             return await self._load_names_cf01(name_cmd, enabled_ids, id_size)
 
         # And then if CF01 isn't available, we can just generate a list of names and return that
-        return {id: f"{type}{id}" for id in enabled_ids}
+        return {id: f"{type}{id}" for id in sorted(enabled_ids)}
 
     async def _get_alarms_for_priority(
         self, priority: int, last_area: int | None = None, last_point: int | None = None
     ) -> None:
         request = bytearray([priority])
-        if last_area and last_point:
+        if last_area is not None and last_point is not None:
             request.extend(last_area.to_bytes(2, "big"))
             request.extend(last_point.to_bytes(2, "big"))
         response_detail = await self._send_command(CMD.ALARM_MEMORY_DETAIL, request)
@@ -874,11 +867,10 @@ class Panel:
             while True:
                 # CF1 returns at most 99 points with no way to page; CF3 pages
                 # with a trailing "more points" status word.
-                request = bytearray([0x03]) + start.to_bytes(2, "big") if format == 3 else bytearray()
+                request = b"\x03" + start.to_bytes(2, "big") if format == 3 else b""
                 data = await self._send_command(CMD.REQUEST_BYPASSED_POINTS, request)
-                more = False
-                if format == 3 and len(data) >= 2:
-                    more = BE_INT.int16(data, len(data) - 2) == 1
+                more = format == 3 and data[-2:] == b"\x00\x01"
+                if format == 3:
                     data = data[:-2]
                 ids = [BE_INT.int16(data, i) for i in range(0, len(data) - 1, 2)]
                 bypassed.update(ids)
@@ -886,16 +878,18 @@ class Panel:
                     break
                 start = ids[-1] + 1
         except NackError:
-            if not self._bypassed_points_errored:
-                LOG.warning("Failed to load bypassed points; ensure your user has authority to bypass points.")
-                self._bypassed_points_errored = True
+            LOG.warning(
+                "Failed to load bypassed points; ensure your user has authority to bypass points."
+            )
+            self._bypassed_points_supported_format = 0
             return
         for id, point in self.points.items():
             point._set_bypassed(id in bypassed)
 
     async def _set_point_bypass(self, cmd: int, point_id: int) -> None:
-        if not self._supports_bypass:
-            raise NotImplementedError("Point bypass is not supported by this panel.")
+        if point_id <= 0:
+            # On AMAX panels, 0x0000 overrides system faults and tampers.
+            raise ValueError(f"Invalid point id: {point_id}")
         await self._send_command(cmd, point_id.to_bytes(2, "big"))
         # The panel does not push bypass changes via subscriptions.
         await self._load_bypassed_points()
