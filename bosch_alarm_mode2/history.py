@@ -185,8 +185,13 @@ class BGHistoryParser(HistoryParser):
 class History:
     def __init__(self) -> None:
         self._events: list[HistoryEvent] = []
+        self._event_ids: set[int] = set()
         self._parser: HistoryParser | None = None
         self._max_count = 0
+        self._polled_event_id: int | None = None
+        self._last_polled_date: datetime | None = None
+        self._lookback_probed = False
+        self._initial_load_complete = False
         self.has_errored = False
 
     @property
@@ -194,11 +199,15 @@ class History:
         return self._events
 
     @property
+    def initial_load_complete(self) -> bool:
+        return self._initial_load_complete
+
+    @property
     def last_event_id(self) -> int:
         # Requesting a very large starting event id causes the panel to reply
         # with the event number of the next event to be written to the history,
         # allowing us to discover the max existing event id.
-        return self._events[-1][0] if self._events else 0xFFFFFFFF
+        return self._polled_event_id if self._polled_event_id is not None else 0xFFFFFFFF
 
     def init_for_panel(self, panel_type: PANEL_FAMILY) -> None:
         if panel_type == PANEL_FAMILY.SOLUTION:
@@ -208,10 +217,21 @@ class History:
         elif panel_type in (PANEL_FAMILY.B_SERIES, PANEL_FAMILY.G_SERIES, PANEL_FAMILY.GV4):
             self._parser = BGHistoryParser()
 
+    def _insert_event(self, event: HistoryEvent) -> bool:
+        if event.id in self._event_ids:
+            return False
+        self._event_ids.add(event.id)
+        if not self._events or event.id > self._events[-1].id:
+            self._events.append(event)
+        else:
+            self._events.append(event)
+            self._events.sort(key=lambda e: e.id)
+        return True
+
     def _append_error(self, id: int, excp: Exception) -> None:
         error_str = f"parse error: {repr(excp)}"
         LOG.error("History event " + error_str)
-        self._events.append(HistoryEvent(id, datetime.now(), error_str))
+        self._insert_event(HistoryEvent(id, datetime.now(), error_str))
 
     def parse_polled_events(self, event_data: bytearray | None) -> int | None:
         if not event_data or not self._parser:
@@ -222,24 +242,36 @@ class History:
         # Panels can have large numbers of history events, which take a very
         # long time load. Limit to EVENT_LOOKBACK_COUNT most recent events.
         if count == 0:
-            return max(0, start - EVENT_LOOKBACK_COUNT - 1) if len(self._events) == 0 else None
+            if self._polled_event_id is None and not self._lookback_probed:
+                self._lookback_probed = True
+                return max(0, start - EVENT_LOOKBACK_COUNT - 1)
+            self._initial_load_complete = True
+            return None
 
         event_length = len(event_data) // count
         for i in range(start, start + count):
+            raw_chunk = event_data[:event_length]
+            event_data = event_data[event_length:]
             try:
-                e = self._parser.parse_polled_event(i, event_data)
-                if self._events and e.date < self._events[-1].date:
+                e = self._parser.parse_polled_event(i, raw_chunk)
+                if self._last_polled_date is not None and e.date < self._last_polled_date:
+                    self._initial_load_complete = True
                     return None
+                self._last_polled_date = e.date
+                self._polled_event_id = i
                 LOG.debug(e)
-                self._events.append(e)
-                event_data = event_data[event_length:]
+                self._insert_event(e)
             except Exception as excp:
+                self._polled_event_id = i
                 self._append_error(i, excp)
 
         if count > self._max_count:
             self._max_count = count
         # A truncated batch indicates the end of events.
-        return self.last_event_id if count == self._max_count else None
+        if count == self._max_count and self._polled_event_id is not None:
+            return self._polled_event_id
+        self._initial_load_complete = True
+        return None
 
     def parse_subscription_event(self, raw_event: bytearray) -> int:
         if not self._parser:
@@ -251,7 +283,7 @@ class History:
             total_len = 25 + text_len
             e = self._parser.parse_subscription_event(raw_event)
             LOG.debug(e)
-            self._events.append(e)
+            self._insert_event(e)
             return total_len
         except Exception as excp:
             if event_id:

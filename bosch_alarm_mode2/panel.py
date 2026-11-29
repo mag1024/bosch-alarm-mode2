@@ -214,6 +214,7 @@ class Panel:
         self._monitor_connection_task: asyncio.Task[Any] | None = None
         self._last_msg: datetime | None = None
         self._poll_task: asyncio.Task[None] | None = None
+        self._history_task: asyncio.Task[None] | None = None
 
         # Model is always set by basicinfo
         self.model: PanelModel = None # type: ignore[assignment]
@@ -242,6 +243,7 @@ class Panel:
     LOAD_EXTENDED_INFO = 1 << 0
     LOAD_ENTITIES = 1 << 1
     LOAD_STATUS = 1 << 2
+    LOAD_HISTORY = 1 << 3
     LOAD_ALL = LOAD_EXTENDED_INFO | LOAD_ENTITIES | LOAD_STATUS
 
     async def connect(self, load_selector: int = LOAD_ALL) -> None:
@@ -253,18 +255,24 @@ class Panel:
         if load_selector & self.LOAD_EXTENDED_INFO:
             await self._extended_info()
         if load_selector & self.LOAD_ENTITIES:
-            await self._load_areas()
-            await self._load_points()
-            await self._load_outputs()
-            await self._load_doors()
+            await asyncio.gather(
+                self._load_areas(),
+                self._load_points(),
+                self._load_outputs(),
+                self._load_doors(),
+            )
         if load_selector & self.LOAD_STATUS:
-            await self._load_status()
+            await self._load_status(load_faults=not bool(load_selector & self.LOAD_EXTENDED_INFO))
             if self._set_subscription_supported_format:
                 await self._subscribe()
+                if not (load_selector & self.LOAD_HISTORY):
+                    self._schedule_history_load()
             else:
                 loop = asyncio.get_running_loop()
                 self._poll_task = loop.create_task(self._poll())
                 LOG.info("Panel does not support subscriptions, falling back to polling")
+        if load_selector & self.LOAD_HISTORY:
+            await self._load_history()
 
     @property
     def events(self) -> list[HistoryEvent]:
@@ -279,6 +287,14 @@ class Panel:
                 pass
             finally:
                 self._monitor_connection_task = None
+        if self._history_task:
+            self._history_task.cancel()
+            try:
+                await self._history_task
+            except asyncio.CancelledError:
+                pass
+            finally:
+                self._history_task = None
         if self._connection:
             self._connection.close()
 
@@ -386,16 +402,30 @@ class Panel:
         if self._poll_task:
             self._poll_task.cancel()
             self._poll_task = None
+        if self._history_task:
+            self._history_task.cancel()
+            self._history_task = None
 
-    async def _load_status(self) -> None:
+    async def _load_status(self, load_faults: bool = True) -> None:
         await self._load_entity_status(CMD.AREA_STATUS, self.areas)
         await self._load_entity_status(CMD.POINT_STATUS, self.points)
         await self._load_output_status()
         await self._load_alarm_status()
-        await self._load_history()
-        await self._load_faults()
+        if load_faults:
+            await self._load_faults()
         if self._supports_door:
             await self._load_entity_status(CMD.DOOR_STATUS, self.doors, 1)
+
+    def _schedule_history_load(self, delay: float = 0) -> None:
+        if self._history_task and not self._history_task.done():
+            return
+        loop = asyncio.get_running_loop()
+        self._history_task = loop.create_task(self._run_history_load(delay))
+
+    async def _run_history_load(self, delay: float = 0) -> None:
+        if delay:
+            await asyncio.sleep(delay)
+        await self._load_history()
 
     async def _load_history(self) -> None:
         # Don't retrieve history when in any state that isn't disarmed, as panels do not support this.
@@ -410,13 +440,17 @@ class Panel:
                 request.extend(event_id.to_bytes(4, "big"))
                 data = await self._send_command(self._history_cmd, request)
                 self._last_msg = datetime.now()
-                if event_id := self._history.parse_polled_events(data):
+                prev_size = len(self.events)
+                event_id = self._history.parse_polled_events(data)
+                if len(self.events) > prev_size:
                     self.history_observer._notify()
             if len(self.events) != start_size:
                 LOG.debug(
                     "Loaded %d history events in %.2fs"
                     % (len(self.events) - start_size, time.perf_counter() - start_t)
                 )
+        except (asyncio.InvalidStateError, ConnectionError):
+            return
         except NackError:
             if not self._history.has_errored:
                 LOG.warning(
@@ -439,6 +473,7 @@ class Panel:
             try:
                 await asyncio.sleep(1)
                 await self._load_status()
+                await self._load_history()
                 self._last_msg = datetime.now()
             except asyncio.exceptions.CancelledError:
                 raise
@@ -603,6 +638,8 @@ class Panel:
             version = data[0]
             revision = int.from_bytes(data[1:2], "big")
             self.firmware_version = "v%d.%d" % (version, revision)
+            if len(data) >= 7:
+                self._set_panel_faults(BE_INT.int16(data, 5))
 
     def _set_panel_faults(self, faults: int) -> None:
         self._faults_bitmap = faults
@@ -663,32 +700,38 @@ class Panel:
 
     async def _load_names_cf03(self, name_cmd: int, enabled_ids: list[int]) -> dict[int, str]:
         id = 0
-        names = {}
-        while True:
+        names: dict[int, str] = {}
+        enabled_set = set(enabled_ids)
+        max_id = max(enabled_set)
+        while len(names) < len(enabled_set) and id < max_id:
             request = bytearray(id.to_bytes(2, "big"))
             request.append(0x00)  # primary language
             request.append(0x01)  # return many
             data = await self._send_command(name_cmd, request)
             if not data:
                 break
+            prev_id = id
             while data:
                 id = BE_INT.int16(data)
                 name, data = data[2:].split(b"\x00", 1)
-                if id in enabled_ids:
+                if id in enabled_set:
                     names[id] = name.decode("utf8")
+            if id <= prev_id:
+                break
         return names
 
     async def _load_names_cf01(
         self, name_cmd: int, enabled_ids: list[int], id_size: int = 2
     ) -> dict[int, str]:
-        names: dict[int, str] = {}
-        for id in enabled_ids:
-            request = bytearray(id.to_bytes(id_size, "big"))
+        async def _fetch_name(entity_id: int) -> tuple[int, str]:
+            request = bytearray(entity_id.to_bytes(id_size, "big"))
             request.append(0x00)  # primary language
             data = await self._send_command(name_cmd, request)
             name = data.split(b"\x00", 1)[0]
-            names[id] = name.decode("utf8")
-        return names
+            return entity_id, name.decode("utf8")
+
+        results = await asyncio.gather(*(_fetch_name(id) for id in enabled_ids))
+        return dict(results)
 
     async def _load_entity_set(self, cmd: int) -> list[int]:
         data = await self._send_command(cmd)
@@ -708,6 +751,8 @@ class Panel:
         self, name_cmd: int, config_cmd: int, supported_format: int, type: str, id_size: int = 2
     ) -> dict[int, str]:
         enabled_ids = await self._load_entity_set(config_cmd)
+        if not enabled_ids:
+            return {}
 
         if supported_format == 3:
             return await self._load_names_cf03(name_cmd, enabled_ids)
@@ -830,16 +875,11 @@ class Panel:
         LOG.debug("Area %d: %s" % (area_id, AREA_STATUS.TEXT[area_status]))
         return 3
 
-    async def _delayed_load_history(self) -> None:
-        # Some panels seem prone to dropping commands while disarming.
-        await asyncio.sleep(30)
-        await self._load_history()
-
     def _area_on_off_finalizer(self) -> None:
         # If the panel was armed, it is possible that the history was not loaded
         # during startup
-        if len(self.events) == 0:
-            asyncio.create_task(self._delayed_load_history())
+        if not self._history.initial_load_complete:
+            self._schedule_history_load(delay=30)
 
     def _area_ready_consumer(self, data: bytearray) -> int:
         area_id = BE_INT.int16(data)
