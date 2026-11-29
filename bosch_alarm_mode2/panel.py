@@ -20,6 +20,7 @@ from .const import (
     PANEL_FAMILY,
     PanelModel,
     PANEL_MODELS,
+    POINT_ACTION,
     POINT_STATUS,
     USER_TYPE,
 )
@@ -123,6 +124,8 @@ class Area(PanelEntity):
         return self.status in AREA_STATUS.ARMED
 
     def is_triggered(self) -> bool:
+        if self._alarms.intersection(ALARM_MEMORY_PRIORITIES.ALWAYS_TRIGGERED_ALARMS):
+            return True
         return (self.is_armed() or self.is_pending()) and bool(
             self._alarms.intersection(ALARM_MEMORY_PRIORITIES.PRIORITY_ALARMS)
         )
@@ -144,10 +147,15 @@ class Area(PanelEntity):
 class Point(PanelEntity):
     def __init__(self, name: str | None = None, status: int = POINT_STATUS.UNKNOWN):
         self._bypassed = False
+        self._bypassable = False
         PanelEntity.__init__(self, name, status)
 
     def is_bypassed(self) -> bool:
         return self._bypassed
+
+    def is_bypassable(self) -> bool:
+        """Whether the logged-in user has authority to bypass this point."""
+        return self._bypassable
 
     def _set_bypassed(self, bypassed: bool) -> None:
         if self._bypassed != bypassed:
@@ -247,6 +255,7 @@ class Panel:
         self._supports_bypass = False
         self._bypassed_points_supported_format = 0
         self._bypassed_points_errored = False
+        self._supports_allowed_point_actions = False
         self._set_subscription_supported_format = 0
         self._area_text_supported_format = 0
         self._output_text_supported_format = 0
@@ -320,7 +329,7 @@ class Panel:
         await self._send_command(CMD.SET_PANIC_ALARM, bytearray([0x01]))
 
     def is_bypass_supported(self) -> bool:
-        return self._supports_bypass
+        return self._supports_bypass and any(p.is_bypassable() for p in self.points.values())
 
     async def point_bypass(self, point_id: int) -> None:
         await self._set_point_bypass(CMD.BYPASS_POINTS, point_id)
@@ -602,6 +611,7 @@ class Panel:
         self._supports_panic_alarm = bool(bitmask[28] & 0x10)
         # Both Bypass Points (0x3A) and Unbypass Points (0x3B) are required.
         self._supports_bypass = (bitmask[10] & 0x03) == 0x03
+        self._supports_allowed_point_actions = bool(bitmask[3] & 0x40)
         self._bypassed_points_supported_format = _supported_format(
             bitmask[23], [(0x01, 3)]
         ) or _supported_format(bitmask[10], [(0x08, 1)])
@@ -689,6 +699,32 @@ class Panel:
             "POINT",
         )
         self.points = {id: Point(name) for id, name in names.items()}
+        await self._load_bypassable_points()
+
+    async def _load_bypassable_points(self) -> None:
+        if not self._supports_bypass:
+            return
+        if not self._supports_allowed_point_actions:
+            # Can't ask the panel, so assume every point can be bypassed.
+            bypassable = set(self.points)
+        else:
+            actions = [POINT_ACTION.BYPASS]
+            if self.model.family in (PANEL_FAMILY.SOLUTION, PANEL_FAMILY.AMAX):
+                actions.append(POINT_ACTION.ISOLATE)
+            bypassable = set()
+            for action in actions:
+                try:
+                    bypassable.update(
+                        await self._load_entity_set(
+                            CMD.REQUEST_ALLOWED_POINTS_FOR_POINT_ACTION, bytearray([action])
+                        )
+                    )
+                except NackError:
+                    pass
+            if not bypassable:
+                LOG.info("User does not have authority to bypass any points.")
+        for id, point in self.points.items():
+            point._bypassable = id in bypassable
 
     async def _load_doors(self) -> None:
         if not self._supports_door:
@@ -731,8 +767,8 @@ class Panel:
             names[id] = name.decode("utf8")
         return names
 
-    async def _load_entity_set(self, cmd: int) -> list[int]:
-        data = await self._send_command(cmd)
+    async def _load_entity_set(self, cmd: int, request: bytes = bytearray()) -> list[int]:
+        data = await self._send_command(cmd, request)
         ids = []
         index = 0
         while data:
@@ -777,7 +813,11 @@ class Panel:
                 return
             last_area = area
             last_point = point
-            if area in self.areas:
+            if area == 0:
+                # Area 0 is panel wide, e.g. a panic alarm raised by a user.
+                for a in self.areas.values():
+                    a._set_alarm(priority, True)
+            elif area in self.areas:
                 self.areas[area]._set_alarm(priority, True)
             else:
                 LOG.warning(

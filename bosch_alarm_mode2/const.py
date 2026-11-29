@@ -210,6 +210,9 @@ class ALARM_MEMORY_PRIORITIES:
     FIRE_ALARM = 0x0A
 
     PRIORITY_ALARMS = [0x07, 0x09, 0x0A]
+    # Alarms that trigger an area regardless of its arming state, e.g. a panic
+    # raised while disarmed.
+    ALWAYS_TRIGGERED_ALARMS = [0x08]
     
     TEXT = {
         BURGLARY_TROUBLE: "Burglary Trouble",
@@ -267,6 +270,7 @@ class CMD:
     SET_PANIC_ALARM = 0x84
     REQUEST_PANEL_SYSTEM_STATUS = 0x20
     REQUEST_PERMISSION_FOR_PANEL_ACTION = 0x07
+    REQUEST_ALLOWED_POINTS_FOR_POINT_ACTION = 0x0C
     # Alarm memory details
     ALARM_MEMORY_SUMMARY = 0x08
     ALARM_MEMORY_DETAIL = 0x23
@@ -310,6 +314,14 @@ CMD_REQUEST_MAX = {
     CMD.OUTPUT_STATUS: 600,
     CMD.POINT_STATUS: 66,
 }
+
+
+class POINT_ACTION:
+    BYPASS = 0x12
+    UNBYPASS = 0x13
+    # AMAX and Solution panels report bypass authority as "isolate".
+    ISOLATE = 0x54
+    UNISOLATE = 0x55
 
 
 class PROTOCOL:
