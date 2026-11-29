@@ -60,6 +60,8 @@ class PANEL_FAMILY(Enum):
 class PanelFeature(Flag):
     NONE = 0
     PART_ARM_INSTANT = auto()
+    PANIC_ALARM = auto()
+    POINT_BYPASS = auto()
 
 @dataclass(frozen=True) 
 class PanelModel:
@@ -214,7 +216,8 @@ class ALARM_MEMORY_PRIORITIES:
     GAS_ALARM = 0x09
     FIRE_ALARM = 0x0A
 
-    PRIORITY_ALARMS = [0x07, 0x09, 0x0A]
+    ARMED_ALARMS = frozenset({BURGLARY_ALARM})
+    UNCONDITIONAL_ALARMS = frozenset({PERSONAL_EMERGENCY, GAS_ALARM, FIRE_ALARM})
     
     TEXT = {
         BURGLARY_TROUBLE: "Burglary Trouble",
@@ -269,8 +272,10 @@ class CMD:
     WHAT_ARE_YOU = 0x01
     AUTHENTICATE = 0x06
     LOGIN_REMOTE_USER = 0x3E
+    SET_PANIC_ALARM = 0x84
     REQUEST_PANEL_SYSTEM_STATUS = 0x20
     REQUEST_PERMISSION_FOR_PANEL_ACTION = 0x07
+    REQUEST_ALLOWED_POINTS_FOR_POINT_ACTION = 0x0C
     # Alarm memory details
     ALARM_MEMORY_SUMMARY = 0x08
     ALARM_MEMORY_DETAIL = 0x23
@@ -295,6 +300,9 @@ class CMD:
     # Point group
     REQUEST_CONFIGURED_POINTS = 0x35
     POINT_STATUS = 0x38
+    REQUEST_BYPASSED_POINTS = 0x39
+    BYPASS_POINTS = 0x3A
+    UNBYPASS_POINTS = 0x3B
     POINT_TEXT = 0x3C
     # System group
     SET_SUBSCRIPTION = 0x5F
@@ -316,16 +324,27 @@ CMD_REQUEST_MAX = {
 # Maps CMD -> ((byte_index, bit_mask, format_version), ...), highest format first.
 CMD_CAPABILITIES: dict[int, tuple[tuple[int, int, int], ...]] = {
     CMD.ALARM_MEMORY_SUMMARY: ((2, 0x10, 2), (2, 0x20, 1)),
+    CMD.REQUEST_ALLOWED_POINTS_FOR_POINT_ACTION: ((3, 0x40, 1),),
     CMD.REQUEST_PANEL_SYSTEM_STATUS: ((5, 0x08, 1),),
     CMD.AREA_TEXT: ((7, 0x08, 3), (7, 0x20, 1)),
     CMD.DOOR_STATUS: ((8, 0x40, 1),),
     CMD.DOOR_TEXT: ((8, 0x10, 1),),
     CMD.OUTPUT_TEXT: ((9, 0x10, 3), (9, 0x40, 1)),
+    CMD.BYPASS_POINTS: ((10, 0x02, 1),),
+    CMD.UNBYPASS_POINTS: ((10, 0x01, 1),),
     CMD.POINT_TEXT: ((11, 0x20, 3), (11, 0x80, 1)),
     CMD.PRODUCT_SERIAL: ((13, 0x04, 1),),
     CMD.REQUEST_RAW_HISTORY_EVENTS_EXT: ((16, 0x02, 1),),
+    CMD.REQUEST_BYPASSED_POINTS: ((23, 0x01, 3), (10, 0x08, 1)),
     CMD.SET_SUBSCRIPTION: ((24, 0x40, 2), (16, 0x20, 1)),
+    CMD.SET_PANIC_ALARM: ((28, 0x10, 1),),
 }
+
+
+class POINT_ACTION:
+    BYPASS = 0x12
+    # AMAX and Solution panels report bypass authority as "isolate".
+    ISOLATE = 0x54
 
 
 class PROTOCOL:
