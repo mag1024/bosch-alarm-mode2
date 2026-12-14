@@ -937,7 +937,7 @@ class Panel:
     def _area_on_off_finalizer(self) -> None:
         # If the panel was armed, it is possible that the history was not loaded
         # during startup
-        if len(self.events) == 0:
+        if self._load_selector & self.LOAD_HISTORY and len(self.events) == 0:
             asyncio.create_task(self._delayed_load_history())
 
     def _area_ready_consumer(self, data: bytearray) -> int:
