@@ -267,7 +267,6 @@ class Panel:
     async def load(self, load_selector: int) -> None:
         if load_selector & self.LOAD_EXTENDED_INFO:
             await self._extended_info()
-            self._load_selector &= ~self.LOAD_EXTENDED_INFO
         if load_selector & self.LOAD_ENTITIES:
             await self._load_areas()
             await self._load_points()
