@@ -90,6 +90,10 @@ PANEL_MODELS = {
 }
 
 
+# Target device type for Request Product Serial ID and Version Info [0x4A].
+PRODUCT_SERIAL_TARGET_NETWORK_MODULE = 0x05
+
+
 class AREA_STATUS:
     UNKNOWN = 0x00
     DISARMED = 0x04
