@@ -235,6 +235,7 @@ class Panel:
         self.serial_number: int | None = None
         self._faults_bitmap = 0
         self._history = History()
+        self._load_selector = self.LOAD_ALL
         self.areas: dict[int, Area] = {}
         self.points: dict[int, Point] = {}
         self.outputs: dict[int, Output] = {}
@@ -254,9 +255,11 @@ class Panel:
     LOAD_EXTENDED_INFO = 1 << 0
     LOAD_ENTITIES = 1 << 1
     LOAD_STATUS = 1 << 2
-    LOAD_ALL = LOAD_EXTENDED_INFO | LOAD_ENTITIES | LOAD_STATUS
+    LOAD_HISTORY = 1 << 3
+    LOAD_ALL = LOAD_EXTENDED_INFO | LOAD_ENTITIES | LOAD_STATUS | LOAD_HISTORY
 
     async def connect(self, load_selector: int = LOAD_ALL) -> None:
+        self._load_selector = load_selector
         loop = asyncio.get_running_loop()
         self._monitor_connection_task = loop.create_task(self._monitor_connection())
         await self._connect(load_selector)
@@ -264,11 +267,15 @@ class Panel:
     async def load(self, load_selector: int) -> None:
         if load_selector & self.LOAD_EXTENDED_INFO:
             await self._extended_info()
+            self._load_selector &= ~self.LOAD_EXTENDED_INFO
         if load_selector & self.LOAD_ENTITIES:
             await self._load_areas()
             await self._load_points()
             await self._load_outputs()
             await self._load_doors()
+            self._load_selector &= ~self.LOAD_ENTITIES
+        if load_selector & self.LOAD_HISTORY:
+            await self._load_history()
         if load_selector & self.LOAD_STATUS:
             await self._load_status()
             if self._supports(CMD.SET_SUBSCRIPTION):
@@ -434,7 +441,6 @@ class Panel:
         await self._load_bypassed_points()
         await self._load_output_status()
         await self._load_alarm_status()
-        await self._load_history()
         await self._load_faults()
         if self._supports(CMD.DOOR_STATUS):
             await self._load_entity_status(CMD.DOOR_STATUS, self.doors, 1)
@@ -494,11 +500,9 @@ class Panel:
 
     async def _monitor_connection_once(self) -> None:
         if not self._connection:
-            loaded = self.areas and self.points
-            load_selector = self.LOAD_STATUS if loaded else self.LOAD_ALL
             try:
                 # A panel that accepts the connection but never answers must not stop the monitor for good
-                await asyncio.wait_for(self._connect(load_selector), timeout=300)
+                await asyncio.wait_for(self._connect(self._load_selector), timeout=300)
             except PermissionError:
                 raise
             except (asyncio.InvalidStateError, OSError) as err:
