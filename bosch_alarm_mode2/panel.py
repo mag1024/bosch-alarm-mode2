@@ -270,7 +270,8 @@ class Panel:
             await self._load_outputs()
             await self._load_doors()
         if load_selector & self.LOAD_STATUS:
-            await self._load_status()
+            # Extended info already read the faults from the same panel system status.
+            await self._load_status(load_faults=not load_selector & self.LOAD_EXTENDED_INFO)
             if self._supports(CMD.SET_SUBSCRIPTION):
                 await self._subscribe()
             else:
@@ -428,14 +429,15 @@ class Panel:
             self._poll_task.cancel()
             self._poll_task = None
 
-    async def _load_status(self) -> None:
+    async def _load_status(self, load_faults: bool = True) -> None:
         await self._load_entity_status(CMD.AREA_STATUS, self.areas)
         await self._load_entity_status(CMD.POINT_STATUS, self.points)
         await self._load_bypassed_points()
         await self._load_output_status()
         await self._load_alarm_status()
         await self._load_history()
-        await self._load_faults()
+        if load_faults:
+            await self._load_faults()
         if self._supports(CMD.DOOR_STATUS):
             await self._load_entity_status(CMD.DOOR_STATUS, self.doors, 1)
 
@@ -638,6 +640,7 @@ class Panel:
             version = data[0]
             revision = int.from_bytes(data[1:2], "big")
             self.firmware_version = "v%d.%d" % (version, revision)
+            self._set_panel_faults(BE_INT.int16(data, 5))
 
     def _set_panel_faults(self, faults: int) -> None:
         self._faults_bitmap = faults
@@ -716,18 +719,22 @@ class Panel:
     async def _load_names_cf03(self, name_cmd: int, enabled_ids: set[int]) -> dict[int, str]:
         id = 0
         names = {}
-        while True:
+        while len(names) < len(enabled_ids):
             request = bytearray(id.to_bytes(2, "big"))
             request.append(0x00)  # primary language
             request.append(0x01)  # return many
             data = await self._send_command(name_cmd, request)
             if not data:
                 break
+            start_id = id
             while data:
                 id = BE_INT.int16(data)
                 name, data = data[2:].split(b"\x00", 1)
                 if id in enabled_ids:
                     names[id] = name.decode("utf8")
+            # Guard against a panel that keeps returning the same page.
+            if id <= start_id:
+                break
         return names
 
     async def _load_names_cf01(
@@ -760,6 +767,8 @@ class Panel:
         self, name_cmd: int, config_cmd: int, type: str, id_size: int = 2
     ) -> dict[int, str]:
         enabled_ids = await self._load_entity_set(config_cmd)
+        if not enabled_ids:
+            return {}
         supported_format = self._cmd_format(name_cmd)
 
         if supported_format == 3:
