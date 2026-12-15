@@ -273,8 +273,6 @@ class Panel:
             await self._load_outputs()
             await self._load_doors()
             self._load_selector &= ~self.LOAD_ENTITIES
-        if load_selector & self.LOAD_HISTORY:
-            await self._load_history()
         if load_selector & self.LOAD_STATUS:
             await self._load_status()
             if self._supports(CMD.SET_SUBSCRIPTION):
@@ -283,6 +281,8 @@ class Panel:
                 loop = asyncio.get_running_loop()
                 self._poll_task = loop.create_task(self._poll())
                 LOG.info("Panel does not support subscriptions, falling back to polling")
+        elif load_selector & self.LOAD_HISTORY:
+            await self._load_history()
 
     @property
     def events(self) -> list[HistoryEvent]:
@@ -440,6 +440,8 @@ class Panel:
         await self._load_bypassed_points()
         await self._load_output_status()
         await self._load_alarm_status()
+        if self._load_selector & self.LOAD_HISTORY:
+            await self._load_history()
         await self._load_faults()
         if self._supports(CMD.DOOR_STATUS):
             await self._load_entity_status(CMD.DOOR_STATUS, self.doors, 1)
