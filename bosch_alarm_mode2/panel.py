@@ -266,24 +266,25 @@ class Panel:
 
     async def load(self, load_selector: int) -> None:
         if load_selector & self.LOAD_EXTENDED_INFO:
-            await self._extended_info()
+            await self._load_serial()
         if load_selector & self.LOAD_ENTITIES:
             await self._load_areas()
             await self._load_points()
             await self._load_outputs()
             await self._load_doors()
-            self._load_selector &= ~self.LOAD_ENTITIES
         if load_selector & self.LOAD_STATUS:
-            # Extended info already read the faults from the same panel system status.
-            await self._load_status(load_faults=not load_selector & self.LOAD_EXTENDED_INFO)
+            await self._load_status()
             if self._supports(CMD.SET_SUBSCRIPTION):
                 await self._subscribe()
             else:
                 loop = asyncio.get_running_loop()
                 self._poll_task = loop.create_task(self._poll())
                 LOG.info("Panel does not support subscriptions, falling back to polling")
-        elif load_selector & self.LOAD_HISTORY:
-            await self._load_history()
+        else:
+            if load_selector & self.LOAD_EXTENDED_INFO:
+                await self._load_system_status()
+            if load_selector & self.LOAD_HISTORY:
+                await self._load_history()
 
     @property
     def events(self) -> list[HistoryEvent]:
@@ -435,7 +436,7 @@ class Panel:
             self._poll_task.cancel()
             self._poll_task = None
 
-    async def _load_status(self, load_faults: bool = True) -> None:
+    async def _load_status(self) -> None:
         await self._load_entity_status(CMD.AREA_STATUS, self.areas)
         await self._load_entity_status(CMD.POINT_STATUS, self.points)
         await self._load_bypassed_points()
@@ -443,8 +444,7 @@ class Panel:
         await self._load_alarm_status()
         if self._load_selector & self.LOAD_HISTORY:
             await self._load_history()
-        if load_faults:
-            await self._load_faults()
+        await self._load_system_status()
         if self._supports(CMD.DOOR_STATUS):
             await self._load_entity_status(CMD.DOOR_STATUS, self.doors, 1)
 
@@ -503,9 +503,13 @@ class Panel:
 
     async def _monitor_connection_once(self) -> None:
         if not self._connection:
+            loaded = self.areas and self.points
+            load_selector = (
+                self._load_selector & ~self.LOAD_ENTITIES if loaded else self._load_selector
+            )
             try:
                 # A panel that accepts the connection but never answers must not stop the monitor for good
-                await asyncio.wait_for(self._connect(self._load_selector), timeout=300)
+                await asyncio.wait_for(self._connect(load_selector), timeout=300)
             except PermissionError:
                 raise
             except (asyncio.InvalidStateError, OSError) as err:
@@ -636,10 +640,12 @@ class Panel:
         data = await self._send_command(CMD.REQUEST_DATE_TIME)
         return datetime(data[2] + 2000, data[0], data[1], data[3], data[4])
 
-    async def _extended_info(self) -> None:
-        if self._supports(CMD.PRODUCT_SERIAL):
+    async def _load_serial(self) -> None:
+        if self.serial_number is None and self._supports(CMD.PRODUCT_SERIAL):
             data = await self._send_command(CMD.PRODUCT_SERIAL, b"\x00\x00")
             self.serial_number = int.from_bytes(data[0:6], "big")
+
+    async def _load_system_status(self) -> None:
         if self._supports(CMD.REQUEST_PANEL_SYSTEM_STATUS):
             data = await self._send_command(CMD.REQUEST_PANEL_SYSTEM_STATUS)
             version = data[0]
@@ -658,11 +664,6 @@ class Panel:
     @property
     def panel_faults_ids(self) -> list[int]:
         return [mask for mask in ALARM_PANEL_FAULTS.TEXT if self._faults_bitmap & mask]
-
-    async def _load_faults(self) -> None:
-        if self._supports(CMD.REQUEST_PANEL_SYSTEM_STATUS):
-            data = await self._send_command(CMD.REQUEST_PANEL_SYSTEM_STATUS)
-            self._set_panel_faults(BE_INT.int16(data, 5))
 
     async def _load_outputs(self) -> None:
         names = await self._load_names(
@@ -1008,7 +1009,7 @@ class Panel:
         # Some panels don't support the subscription for panel status
         # Since the panel creates history events for most faults
         # we can just update faults when we get a history event.
-        asyncio.create_task(self._load_faults())
+        asyncio.create_task(self._load_system_status())
         # Bypass changes are not pushed via subscriptions either, but they do
         # generate history events.
         asyncio.create_task(self._load_bypassed_points())
