@@ -1,7 +1,9 @@
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass
 import logging
 import ssl
+import struct
 import time
 from datetime import datetime, timedelta
 from typing import Any, Generator
@@ -24,6 +26,7 @@ from .const import (
     PANEL_MODELS,
     POINT_ACTION,
     POINT_STATUS,
+    PRODUCT_SERIAL_TARGET_NETWORK_MODULE,
     USER_TYPE,
 )
 from .connection import Connection, NackError
@@ -208,6 +211,21 @@ class Output(PanelEntity):
         return f"{self.name}: {OUTPUT_STATUS.TEXT[self.status]}"
 
 
+@dataclass(frozen=True)
+class NetworkModule:
+    index: int
+    serial_number: int
+    hardware_version: str
+    firmware_version: str
+
+    def __repr__(self) -> str:
+        return (
+            f"Network module {self.index}: serial {self.serial_number}, "
+            f"hardware version {self.hardware_version}, "
+            f"firmware version {self.firmware_version}"
+        )
+
+
 class Panel:
     """Connection to a Bosch Alarm Panel using the "Mode 2" API."""
 
@@ -231,8 +249,10 @@ class Panel:
         # Model is always set by basicinfo
         self.model: PanelModel = None # type: ignore[assignment]
         self.protocol_version: str | None = None
-        self.firmware_version: str | None = None
+        self._system_firmware_version: str | None = None
+        self._application_version: str | None = None
         self.serial_number: int | None = None
+        self.network_modules: list[NetworkModule] = []
         self._faults_bitmap = 0
         self._history = History()
         self._load_selector = self.LOAD_ALL
@@ -266,7 +286,7 @@ class Panel:
 
     async def load(self, load_selector: int) -> None:
         if load_selector & self.LOAD_EXTENDED_INFO:
-            await self._load_serial()
+            await self._load_product_info()
         if load_selector & self.LOAD_ENTITIES:
             await self._load_areas()
             await self._load_points()
@@ -285,6 +305,12 @@ class Panel:
                 await self._load_system_status()
             if load_selector & self.LOAD_HISTORY:
                 await self._load_history()
+
+    @property
+    def firmware_version(self) -> str | None:
+        if self.model and self.model.family in (PANEL_FAMILY.B_SERIES, PANEL_FAMILY.G_SERIES):
+            return self._application_version or self._system_firmware_version
+        return self._system_firmware_version
 
     @property
     def events(self) -> list[HistoryEvent]:
@@ -372,6 +398,8 @@ class Panel:
             print("Model:", self.model.name)
         if self.firmware_version:
             print("Firmware version:", self.firmware_version)
+        for module in self.network_modules:
+            print(module)
         if self.protocol_version:
             print("Protocol version:", self.protocol_version)
         if self.serial_number:
@@ -640,18 +668,50 @@ class Panel:
         data = await self._send_command(CMD.REQUEST_DATE_TIME)
         return datetime(data[2] + 2000, data[0], data[1], data[3], data[4])
 
-    async def _load_serial(self) -> None:
-        if self.serial_number is None and self._supports(CMD.PRODUCT_SERIAL):
-            data = await self._send_command(CMD.PRODUCT_SERIAL, b"\x00\x00")
-            self.serial_number = int.from_bytes(data[0:6], "big")
+    async def _load_product_info(self) -> None:
+        if not self._supports(CMD.PRODUCT_SERIAL):
+            return
+        data = await self._send_command(CMD.PRODUCT_SERIAL, b"\x00\x00")
+        self.serial_number, _, self._application_version = _parse_product_info(data)
+        self.network_modules = await self._network_modules()
 
     async def _load_system_status(self) -> None:
-        if self._supports(CMD.REQUEST_PANEL_SYSTEM_STATUS):
-            data = await self._send_command(CMD.REQUEST_PANEL_SYSTEM_STATUS)
-            version = data[0]
-            revision = int.from_bytes(data[1:2], "big")
-            self.firmware_version = "v%d.%d" % (version, revision)
-            self._set_panel_faults(BE_INT.int16(data, 5))
+        if not self._supports(CMD.REQUEST_PANEL_SYSTEM_STATUS):
+            return
+        data = await self._send_command(CMD.REQUEST_PANEL_SYSTEM_STATUS)
+        match self.model.family:
+            case PANEL_FAMILY.SOLUTION:
+                # Solution panels send major, minor and micro bytes instead of a revision.
+                version = f"v{data[0]}.{data[1]}.{data[2]}"
+            case PANEL_FAMILY.B_SERIES | PANEL_FAMILY.G_SERIES:
+                version = f"v{data[0]}.{BE_INT.int16(data, 1)}"
+            case _:
+                version = f"v{data[0]}.{data[1]}"
+        self._system_firmware_version = version
+        self._set_panel_faults(BE_INT.int16(data, 5))
+
+    async def _network_modules(self) -> list[NetworkModule]:
+        modules = []
+        for index in (1, 2):
+            try:
+                data = await self._send_command(
+                    CMD.PRODUCT_SERIAL, bytes([PRODUCT_SERIAL_TARGET_NETWORK_MODULE, index])
+                )
+            except NackError:
+                continue
+            serial, hw_version, fw_version = _parse_product_info(data)
+            # Panels answer with all zeros for an empty module slot.
+            if hw_version is None or fw_version is None:
+                continue
+            modules.append(
+                NetworkModule(
+                    index=index,
+                    serial_number=serial,
+                    hardware_version=hw_version,
+                    firmware_version=fw_version,
+                )
+            )
+        return modules
 
     def _set_panel_faults(self, faults: int) -> None:
         self._faults_bitmap = faults
@@ -1045,3 +1105,17 @@ class Panel:
     @staticmethod
     def _get_arming_id(delay: bool, delay_id: int, instant_id: int | None) -> int:        
         return delay_id if delay or instant_id is None else instant_id
+
+
+def _format_version(data: bytes | bytearray, offset: int = 0) -> str:
+    """Format a Mode 2 version: major (u8), minor (u8), micro (u16 BE)."""
+    return "v%d.%d.%d" % struct.unpack_from(">BBH", data, offset)
+
+
+def _parse_product_info(data: bytes | bytearray) -> tuple[int, str | None, str | None]:
+    """Parse a 0x4A response into (serial_number, hardware_version, application_version)."""
+    serial = int.from_bytes(data[0:6], "big")
+    # Serial (6), then hardware, bootloader, updater and application versions (4 each).
+    if len(data) < 22 or not any(data[18:22]):
+        return serial, None, None
+    return serial, _format_version(data, 6), _format_version(data, 18)

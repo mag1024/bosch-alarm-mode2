@@ -1,2 +1,2 @@
 from .const import PanelFeature as PanelFeature
-from .panel import Panel as Panel
+from .panel import NetworkModule as NetworkModule, Panel as Panel

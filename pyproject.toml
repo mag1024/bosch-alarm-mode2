@@ -15,6 +15,9 @@ classifiers = [
 ]
 dynamic = ["version"]
 
+[project.optional-dependencies]
+firmware = ["aiohttp>=3.9"]
+
 [project.urls]
 Homepage = "https://github.com/mag1024/bosch-alarm-mode2"
 Repository = "https://github.com/mag1024/bosch-alarm-mode2.git"
