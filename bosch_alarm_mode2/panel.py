@@ -669,22 +669,26 @@ class Panel:
         return datetime(data[2] + 2000, data[0], data[1], data[3], data[4])
 
     async def _load_product_info(self) -> None:
-        if self._supports(CMD.PRODUCT_SERIAL):
-            data = await self._send_command(CMD.PRODUCT_SERIAL, b"\x00\x00")
-            self.serial_number, _, self._application_version = _parse_product_info(data)
-            self.network_modules = await self._network_modules()
+        if not self._supports(CMD.PRODUCT_SERIAL):
+            return
+        data = await self._send_command(CMD.PRODUCT_SERIAL, b"\x00\x00")
+        self.serial_number, _, self._application_version = _parse_product_info(data)
+        self.network_modules = await self._network_modules()
 
     async def _load_system_status(self) -> None:
-        if self._supports(CMD.REQUEST_PANEL_SYSTEM_STATUS):
-            data = await self._send_command(CMD.REQUEST_PANEL_SYSTEM_STATUS)
-            if self.model.family == PANEL_FAMILY.SOLUTION:
+        if not self._supports(CMD.REQUEST_PANEL_SYSTEM_STATUS):
+            return
+        data = await self._send_command(CMD.REQUEST_PANEL_SYSTEM_STATUS)
+        match self.model.family:
+            case PANEL_FAMILY.SOLUTION:
                 # Solution panels send major, minor and micro bytes instead of a revision.
-                self._system_firmware_version = "v%d.%d.%d" % (data[0], data[1], data[2])
-            elif self.model.family in (PANEL_FAMILY.B_SERIES, PANEL_FAMILY.G_SERIES):
-                self._system_firmware_version = "v%d.%d" % (data[0], BE_INT.int16(data, 1))
-            else:
-                self._system_firmware_version = "v%d.%d" % (data[0], data[1])
-            self._set_panel_faults(BE_INT.int16(data, 5))
+                version = f"v{data[0]}.{data[1]}.{data[2]}"
+            case PANEL_FAMILY.B_SERIES | PANEL_FAMILY.G_SERIES:
+                version = f"v{data[0]}.{BE_INT.int16(data, 1)}"
+            case _:
+                version = f"v{data[0]}.{data[1]}"
+        self._system_firmware_version = version
+        self._set_panel_faults(BE_INT.int16(data, 5))
 
     async def _network_modules(self) -> list[NetworkModule]:
         modules = []
