@@ -3,6 +3,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 import ssl
+import struct
 import time
 from datetime import datetime, timedelta
 from typing import Any, Generator
@@ -215,7 +216,14 @@ class NetworkModule:
     index: int
     serial_number: int
     hardware_version: str
-    application_version: str
+    firmware_version: str
+
+    def __repr__(self) -> str:
+        return (
+            f"Network module {self.index}: serial {self.serial_number}, "
+            f"hardware version {self.hardware_version}, "
+            f"firmware version {self.firmware_version}"
+        )
 
 
 class Panel:
@@ -241,8 +249,8 @@ class Panel:
         # Model is always set by basicinfo
         self.model: PanelModel = None # type: ignore[assignment]
         self.protocol_version: str | None = None
-        self.firmware_version: str | None = None
-        self.application_version: str | None = None
+        self._system_firmware_version: str | None = None
+        self._application_version: str | None = None
         self.serial_number: int | None = None
         self.network_modules: list[NetworkModule] = []
         self._faults_bitmap = 0
@@ -297,6 +305,12 @@ class Panel:
                 await self._load_system_status()
             if load_selector & self.LOAD_HISTORY:
                 await self._load_history()
+
+    @property
+    def firmware_version(self) -> str | None:
+        if self.model and self.model.family in (PANEL_FAMILY.B_SERIES, PANEL_FAMILY.G_SERIES):
+            return self._application_version or self._system_firmware_version
+        return self._system_firmware_version
 
     @property
     def events(self) -> list[HistoryEvent]:
@@ -384,14 +398,8 @@ class Panel:
             print("Model:", self.model.name)
         if self.firmware_version:
             print("Firmware version:", self.firmware_version)
-        if self.application_version:
-            print("Application version:", self.application_version)
         for module in self.network_modules:
-            print(
-                f"Network module {module.index}: serial {module.serial_number},",
-                f"hardware version {module.hardware_version},",
-                f"application version {module.application_version}",
-            )
+            print(module)
         if self.protocol_version:
             print("Protocol version:", self.protocol_version)
         if self.serial_number:
@@ -663,10 +671,7 @@ class Panel:
     async def _load_product_info(self) -> None:
         if self._supports(CMD.PRODUCT_SERIAL):
             data = await self._send_command(CMD.PRODUCT_SERIAL, b"\x00\x00")
-            self.serial_number = int.from_bytes(data[0:6], "big")
-            # Serial (6), then hardware, bootloader, updater and application versions (4 each).
-            if len(data) >= 22 and any(data[18:22]):
-                self.application_version = _format_version(data[18:22])
+            self.serial_number, _, self._application_version = _parse_product_info(data)
             self.network_modules = await self._network_modules()
 
     async def _load_system_status(self) -> None:
@@ -674,11 +679,11 @@ class Panel:
             data = await self._send_command(CMD.REQUEST_PANEL_SYSTEM_STATUS)
             if self.model.family == PANEL_FAMILY.SOLUTION:
                 # Solution panels send major, minor and micro bytes instead of a revision.
-                self.firmware_version = "v%d.%d.%d" % (data[0], data[1], data[2])
+                self._system_firmware_version = "v%d.%d.%d" % (data[0], data[1], data[2])
             elif self.model.family in (PANEL_FAMILY.B_SERIES, PANEL_FAMILY.G_SERIES):
-                self.firmware_version = "v%d.%d" % (data[0], BE_INT.int16(data, 1))
+                self._system_firmware_version = "v%d.%d" % (data[0], BE_INT.int16(data, 1))
             else:
-                self.firmware_version = "v%d.%d" % (data[0], data[1])
+                self._system_firmware_version = "v%d.%d" % (data[0], data[1])
             self._set_panel_faults(BE_INT.int16(data, 5))
 
     async def _network_modules(self) -> list[NetworkModule]:
@@ -690,15 +695,16 @@ class Panel:
                 )
             except NackError:
                 continue
+            serial, hw_version, fw_version = _parse_product_info(data)
             # Panels answer with all zeros for an empty module slot.
-            if len(data) < 22 or not any(data[18:22]):
+            if hw_version is None or fw_version is None:
                 continue
             modules.append(
                 NetworkModule(
                     index=index,
-                    serial_number=int.from_bytes(data[0:6], "big"),
-                    hardware_version=_format_version(data[6:10]),
-                    application_version=_format_version(data[18:22]),
+                    serial_number=serial,
+                    hardware_version=hw_version,
+                    firmware_version=fw_version,
                 )
             )
         return modules
@@ -1097,6 +1103,15 @@ class Panel:
         return delay_id if delay or instant_id is None else instant_id
 
 
-def _format_version(data: bytes | bytearray) -> str:
+def _format_version(data: bytes | bytearray, offset: int = 0) -> str:
     """Format a Mode 2 version: major (u8), minor (u8), micro (u16 BE)."""
-    return "v%d.%d.%d" % (data[0], data[1], int.from_bytes(data[2:4], "big"))
+    return "v%d.%d.%d" % struct.unpack_from(">BBH", data, offset)
+
+
+def _parse_product_info(data: bytes | bytearray) -> tuple[int, str | None, str | None]:
+    """Parse a 0x4A response into (serial_number, hardware_version, application_version)."""
+    serial = int.from_bytes(data[0:6], "big")
+    # Serial (6), then hardware, bootloader, updater and application versions (4 each).
+    if len(data) < 22 or not any(data[18:22]):
+        return serial, None, None
+    return serial, _format_version(data, 6), _format_version(data, 18)
