@@ -35,6 +35,9 @@ from .utils import BE_INT, Observable
 
 LOG = logging.getLogger(__name__)
 
+# How often polled panels are checked for added or removed areas, points, outputs and doors.
+ENTITY_SYNC_INTERVAL = timedelta(minutes=1)
+
 ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 ssl_context.check_hostname = False
 ssl_context.verify_mode = ssl.CERT_NONE
@@ -241,6 +244,8 @@ class Panel:
         self.connection_status_observer = Observable()
         self.history_observer = Observable()
         self.faults_observer = Observable()
+        # Notified when areas, points, outputs or doors are added or removed on the panel.
+        self.config_observer = Observable()
         self._connection: Connection | None = None
         self._monitor_connection_task: asyncio.Task[Any] | None = None
         self._last_msg: datetime | None = None
@@ -260,6 +265,11 @@ class Panel:
         self.points: dict[int, Point] = {}
         self.outputs: dict[int, Output] = {}
         self.doors: dict[int, Door] = {}
+        self._entities_loaded = False
+        self._entity_sync_lock = asyncio.Lock()
+        self._last_entity_sync = datetime.fromtimestamp(0)
+        self._config_checksum: int | None = None
+        self._config_sync_task: asyncio.Task[None] | None = None
 
         self._partial_arming_id = (AREA_ARMING_STATUS.PERIMETER_DELAY, AREA_ARMING_STATUS.PERIMETER_INSTANT)
         self._all_arming_id = (AREA_ARMING_STATUS.MASTER_DELAY, AREA_ARMING_STATUS.MASTER_INSTANT)
@@ -288,10 +298,16 @@ class Panel:
         if load_selector & self.LOAD_EXTENDED_INFO:
             await self._load_product_info()
         if load_selector & self.LOAD_ENTITIES:
-            await self._load_areas()
-            await self._load_points()
-            await self._load_outputs()
-            await self._load_doors()
+            if self._entities_loaded:
+                # Only pick up what changed on the panel while disconnected.
+                await self._sync_entities()
+            else:
+                await self._load_areas()
+                await self._load_points()
+                await self._load_outputs()
+                await self._load_doors()
+                self._entities_loaded = True
+                self._last_entity_sync = datetime.now()
         if load_selector & self.LOAD_STATUS:
             await self._load_status()
             if self._supports(CMD.SET_SUBSCRIPTION):
@@ -524,6 +540,8 @@ class Panel:
                 await asyncio.sleep(1)
                 await self._load_status()
                 self._last_msg = datetime.now()
+                if datetime.now() - self._last_entity_sync >= ENTITY_SYNC_INTERVAL:
+                    await self._sync_entities()
             except asyncio.exceptions.CancelledError:
                 raise
             except:
@@ -531,13 +549,9 @@ class Panel:
 
     async def _monitor_connection_once(self) -> None:
         if not self._connection:
-            loaded = self.areas and self.points
-            load_selector = (
-                self._load_selector & ~self.LOAD_ENTITIES if loaded else self._load_selector
-            )
             try:
                 # A panel that accepts the connection but never answers must not stop the monitor for good
-                await asyncio.wait_for(self._connect(load_selector), timeout=300)
+                await asyncio.wait_for(self._connect(self._load_selector), timeout=300)
             except PermissionError:
                 raise
             except (asyncio.InvalidStateError, OSError) as err:
@@ -771,6 +785,61 @@ class Panel:
         for id, point in self.points.items():
             point._bypassable = id in bypassable
 
+    async def _sync_entity_dict(
+        self,
+        entities: dict[int, Any],
+        factory: Callable[[str], Any],
+        name_cmd: int,
+        config_cmd: int,
+        type: str,
+        id_size: int = 2,
+    ) -> bool:
+        configured = await self._load_entity_set(config_cmd)
+        added = configured - entities.keys()
+        removed = entities.keys() - configured
+        if not added and not removed:
+            return False
+        names = await self._load_names_for(name_cmd, added, type, id_size)
+        # Existing objects are kept, as clients hold references to them.
+        for id in removed:
+            del entities[id]
+        for id, name in names.items():
+            entities[id] = factory(name)
+        return True
+
+    async def _sync_entities(self) -> bool:
+        """Pick up areas, points, outputs and doors added or removed on the panel."""
+        async with self._entity_sync_lock:
+            changed = await self._sync_entity_dict(
+                self.areas, Area, CMD.AREA_TEXT, CMD.REQUEST_CONFIGURED_AREAS, "AREA"
+            )
+            if await self._sync_entity_dict(
+                self.points, Point, CMD.POINT_TEXT, CMD.REQUEST_CONFIGURED_POINTS, "POINT"
+            ):
+                await self._load_bypassable_points()
+                changed = True
+            if await self._sync_entity_dict(
+                self.outputs, Output, CMD.OUTPUT_TEXT, CMD.REQUEST_CONFIGURED_OUTPUTS, "OUTPUT", 1
+            ):
+                changed = True
+            if self._supports(CMD.DOOR_STATUS) and await self._sync_entity_dict(
+                self.doors, Door, CMD.DOOR_TEXT, CMD.REQUEST_CONFIGURED_DOORS, "DOOR", 1
+            ):
+                changed = True
+            self._last_entity_sync = datetime.now()
+        if changed:
+            LOG.info("Panel configuration changed")
+            self.config_observer._notify()
+        return changed
+
+    async def _sync_entities_and_status(self) -> None:
+        try:
+            if await self._sync_entities():
+                # Subscriptions only report changes, so new entities need their initial status.
+                await self._load_status()
+        except (asyncio.InvalidStateError, OSError, NackError) as err:
+            LOG.debug("Syncing the panel configuration failed: %r", err)
+
     async def _load_doors(self) -> None:
         if not self._supports(CMD.DOOR_STATUS):
             return
@@ -833,6 +902,11 @@ class Panel:
         self, name_cmd: int, config_cmd: int, type: str, id_size: int = 2
     ) -> dict[int, str]:
         enabled_ids = await self._load_entity_set(config_cmd)
+        return await self._load_names_for(name_cmd, enabled_ids, type, id_size)
+
+    async def _load_names_for(
+        self, name_cmd: int, enabled_ids: set[int], type: str, id_size: int = 2
+    ) -> dict[int, str]:
         if not enabled_ids:
             return {}
         supported_format = self._cmd_format(name_cmd)
@@ -911,9 +985,12 @@ class Panel:
             response = await self._send_command(status_cmd, request)
             while response:
                 if id_size == 2:
-                    entities[BE_INT.int16(response)].status = response[2]
+                    id, status = BE_INT.int16(response), response[2]
                 else:
-                    entities[response[0]].status = response[1]
+                    id, status = response[0], response[1]
+                # The entity may have been removed by a configuration sync meanwhile.
+                if (entity := entities.get(id)) is not None:
+                    entity.status = status
                 response = response[id_size + 1 :]
 
     async def _load_bypassed_points(self) -> None:
@@ -983,7 +1060,7 @@ class Panel:
         data += SUBSCRIBE  # confidence / heartbeat
         data += SUBSCRIBE  # event mem
         data += SUBSCRIBE  # event log
-        data += IGNORE  # config change
+        data += SUBSCRIBE  # config change
         data += SUBSCRIBE  # area on/off
         data += SUBSCRIBE  # area ready
         data += SUBSCRIBE  # output status
@@ -994,6 +1071,14 @@ class Panel:
             data += SUBSCRIBE  # panel system status
             data += IGNORE  # wireless learn mode state (unused)
         await self._send_command(CMD.SET_SUBSCRIPTION, data)
+
+    def _config_change_consumer(self, data: bytearray) -> int:
+        # The overall configuration checksum, which changes with any programming change.
+        checksum = BE_INT.int32(data)
+        if checksum != self._config_checksum:
+            self._config_checksum = checksum
+            self._config_sync_task = asyncio.create_task(self._sync_entities_and_status())
+        return 4
 
     def _area_on_off_consumer(self, data: bytearray) -> int:
         area_id = BE_INT.int16(data)
@@ -1084,6 +1169,7 @@ class Panel:
             0x00: (lambda data: 0, None),  # heartbeat
             0x01: (self._event_summary_consumer, None),
             0x02: (self._event_history_consumer, self._event_history_finalizer),
+            0x03: (self._config_change_consumer, None),
             0x04: (self._area_on_off_consumer, self._area_on_off_finalizer),
             0x05: (self._area_ready_consumer, None),
             0x06: (self._output_status_consumer, self._output_status_finalizer),
