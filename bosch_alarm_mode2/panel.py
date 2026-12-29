@@ -788,7 +788,7 @@ class Panel:
             }
             bypassable = await self._load_bypassable_ids(configured["POINT"])
 
-            # Nothing is awaited from here on, so a failed sync changes nothing.
+            # Apply only once every request has succeeded, so a failed sync is retried in full.
             first_load = not (self.areas or self.points)
             changed = False
             for entities, factory, label, *_ in types:
