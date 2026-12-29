@@ -773,24 +773,29 @@ class Panel:
                 types.append(
                     (self.doors, Door, "DOOR", CMD.REQUEST_CONFIGURED_DOORS, CMD.DOOR_TEXT, 1)
                 )
-            configured = [await self._load_entity_set(config_cmd) for *_, config_cmd, _, _ in types]
+            configured = {
+                label: await self._load_entity_set(config_cmd)
+                for _, _, label, config_cmd, _, _ in types
+            }
             # Without a checksum, only added and removed entities are noticed.
-            if checksum is None and configured == [entities.keys() for entities, *_ in types]:
+            if checksum is None and all(
+                configured[label] == entities.keys() for entities, _, label, *_ in types
+            ):
                 return False
-            names = [
-                await self._load_names(name_cmd, ids, label, id_size)
-                for (_, _, label, _, name_cmd, id_size), ids in zip(types, configured)
-            ]
-            bypassable = await self._load_bypassable_ids(configured[1])
+            names = {
+                label: await self._load_names(name_cmd, configured[label], label, id_size)
+                for _, _, label, _, name_cmd, id_size in types
+            }
+            bypassable = await self._load_bypassable_ids(configured["POINT"])
 
             # Nothing is awaited from here on, so a failed sync changes nothing.
             first_load = not (self.areas or self.points)
             changed = False
-            for (entities, factory, *_), ids, new_names in zip(types, configured, names):
-                for id in entities.keys() - ids:
+            for entities, factory, label, *_ in types:
+                for id in entities.keys() - configured[label]:
                     del entities[id]
                     changed = True
-                for id, name in new_names.items():
+                for id, name in names[label].items():
                     if id not in entities:
                         entities[id] = factory(name)
                         changed = True
