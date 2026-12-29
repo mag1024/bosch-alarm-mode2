@@ -309,6 +309,7 @@ class CMD:
     UNBYPASS_POINTS = 0x3B
     POINT_TEXT = 0x3C
     # System group
+    REQUEST_CONFIG_CHECKSUM = 0x5E
     SET_SUBSCRIPTION = 0x5F
     # Diagnostic group
     PRODUCT_SERIAL = 0x4A
@@ -340,6 +341,7 @@ CMD_CAPABILITIES: dict[int, tuple[tuple[int, int, int], ...]] = {
     CMD.PRODUCT_SERIAL: ((13, 0x04, 1),),
     CMD.REQUEST_RAW_HISTORY_EVENTS_EXT: ((16, 0x02, 1),),
     CMD.REQUEST_BYPASSED_POINTS: ((23, 0x01, 3), (10, 0x08, 1)),
+    CMD.REQUEST_CONFIG_CHECKSUM: ((16, 0x40, 1),),
     CMD.SET_SUBSCRIPTION: ((24, 0x40, 2), (16, 0x20, 1)),
     CMD.SET_PANIC_ALARM: ((28, 0x10, 1),),
 }
