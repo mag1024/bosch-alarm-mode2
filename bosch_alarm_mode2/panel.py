@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import logging
 import ssl
@@ -226,6 +226,29 @@ class NetworkModule:
         )
 
 
+@dataclass(frozen=True)
+class _EntitySpec:
+    entities: dict[int, Any]
+    factory: type[Area] | type[Point] | type[Output] | type[Door]
+    config_cmd: int
+    name_cmd: int
+    id_size: int = 2
+
+    def apply(self, configured: set[int], names: dict[int, str]) -> bool:
+        changed = False
+        for id in self.entities.keys() - configured:
+            del self.entities[id]
+            changed = True
+        for id, name in names.items():
+            if (entity := self.entities.get(id)) is None:
+                self.entities[id] = self.factory(name)
+                changed = True
+            elif entity.name != name:
+                entity.name = name
+                changed = True
+        return changed
+
+
 class Panel:
     """Connection to a Bosch Alarm Panel using the "Mode 2" API."""
 
@@ -241,6 +264,8 @@ class Panel:
         self.connection_status_observer = Observable()
         self.history_observer = Observable()
         self.faults_observer = Observable()
+        # Notified when areas, points, outputs or doors are added, removed or edited on the panel.
+        self.config_observer = Observable()
         self._connection: Connection | None = None
         self._monitor_connection_task: asyncio.Task[Any] | None = None
         self._last_msg: datetime | None = None
@@ -260,6 +285,8 @@ class Panel:
         self.points: dict[int, Point] = {}
         self.outputs: dict[int, Output] = {}
         self.doors: dict[int, Door] = {}
+        self._entity_sync_lock = asyncio.Lock()
+        self._config_checksum: int | None = None
 
         self._partial_arming_id = (AREA_ARMING_STATUS.PERIMETER_DELAY, AREA_ARMING_STATUS.PERIMETER_INSTANT)
         self._all_arming_id = (AREA_ARMING_STATUS.MASTER_DELAY, AREA_ARMING_STATUS.MASTER_INSTANT)
@@ -285,26 +312,28 @@ class Panel:
         await self._connect(load_selector)
 
     async def load(self, load_selector: int) -> None:
+        entities_changed = False
         if load_selector & self.LOAD_EXTENDED_INFO:
             await self._load_product_info()
         if load_selector & self.LOAD_ENTITIES:
-            await self._load_areas()
-            await self._load_points()
-            await self._load_outputs()
-            await self._load_doors()
-        if load_selector & self.LOAD_STATUS:
-            await self._load_status()
-            if self._supports(CMD.SET_SUBSCRIPTION):
-                await self._subscribe()
+            entities_changed = await self._sync_entities()
+        try:
+            if load_selector & self.LOAD_STATUS:
+                await self._load_status()
+                if self._supports(CMD.SET_SUBSCRIPTION):
+                    await self._subscribe()
+                else:
+                    loop = asyncio.get_running_loop()
+                    self._poll_task = loop.create_task(self._poll())
+                    LOG.info("Panel does not support subscriptions, falling back to polling")
             else:
-                loop = asyncio.get_running_loop()
-                self._poll_task = loop.create_task(self._poll())
-                LOG.info("Panel does not support subscriptions, falling back to polling")
-        else:
-            if load_selector & self.LOAD_EXTENDED_INFO:
-                await self._load_system_status()
-            if load_selector & self.LOAD_HISTORY:
-                await self._load_history()
+                if load_selector & self.LOAD_EXTENDED_INFO:
+                    await self._load_system_status()
+                if load_selector & self.LOAD_HISTORY:
+                    await self._load_history()
+        finally:
+            if entities_changed:
+                self.config_observer._notify()
 
     @property
     def firmware_version(self) -> str | None:
@@ -519,10 +548,17 @@ class Panel:
                 logging.exception("Connection monitor exception")
 
     async def _poll(self) -> None:
+        polls = 0
         while True:
             try:
                 await asyncio.sleep(1)
-                await self._load_status()
+                polls += 1
+                entities_changed = polls % 100 == 0 and await self._sync_entities()
+                try:
+                    await self._load_status()
+                finally:
+                    if entities_changed:
+                        self.config_observer._notify()
                 self._last_msg = datetime.now()
             except asyncio.exceptions.CancelledError:
                 raise
@@ -531,13 +567,9 @@ class Panel:
 
     async def _monitor_connection_once(self) -> None:
         if not self._connection:
-            loaded = self.areas and self.points
-            load_selector = (
-                self._load_selector & ~self.LOAD_ENTITIES if loaded else self._load_selector
-            )
             try:
                 # A panel that accepts the connection but never answers must not stop the monitor for good
-                await asyncio.wait_for(self._connect(load_selector), timeout=300)
+                await asyncio.wait_for(self._connect(self._load_selector), timeout=300)
             except PermissionError:
                 raise
             except (asyncio.InvalidStateError, OSError) as err:
@@ -725,62 +757,99 @@ class Panel:
     def panel_faults_ids(self) -> list[int]:
         return [mask for mask in ALARM_PANEL_FAULTS.TEXT if self._faults_bitmap & mask]
 
-    async def _load_outputs(self) -> None:
-        names = await self._load_names(
-            CMD.OUTPUT_TEXT,
-            CMD.REQUEST_CONFIGURED_OUTPUTS,
-            "OUTPUT",
-            1,
-        )
-        self.outputs = {id: Output(name) for id, name in names.items()}
-
-    async def _load_areas(self) -> None:
-        names = await self._load_names(
-            CMD.AREA_TEXT,
-            CMD.REQUEST_CONFIGURED_AREAS,
-            "AREA",
-        )
-        self.areas = {id: Area(name) for id, name in names.items()}
-
-    async def _load_points(self) -> None:
-        names = await self._load_names(
-            CMD.POINT_TEXT,
-            CMD.REQUEST_CONFIGURED_POINTS,
-            "POINT",
-        )
-        self.points = {id: Point(name) for id, name in names.items()}
-        await self._load_bypassable_points()
-
-    async def _load_bypassable_points(self) -> None:
+    async def _load_bypassable_ids(self, point_ids: set[int]) -> set[int]:
         if not self._supports(CMD.BYPASS_POINTS, CMD.UNBYPASS_POINTS):
-            return
+            return set()
         if not self._supports(CMD.REQUEST_ALLOWED_POINTS_FOR_POINT_ACTION):
             # Can't ask the panel, so assume every point can be bypassed.
-            bypassable = set(self.points)
-        else:
-            bypassable = set()
-            for action in self._bypass_actions:
-                try:
-                    bypassable |= await self._load_entity_set(
-                        CMD.REQUEST_ALLOWED_POINTS_FOR_POINT_ACTION, bytes([action])
-                    )
-                except NackError:
-                    pass
-            if not bypassable:
-                LOG.info("User does not have authority to bypass any points.")
-        for id, point in self.points.items():
-            point._bypassable = id in bypassable
+            return point_ids
+        bypassable: set[int] = set()
+        for action in self._bypass_actions:
+            try:
+                bypassable |= await self._load_entity_set(
+                    CMD.REQUEST_ALLOWED_POINTS_FOR_POINT_ACTION, bytes([action])
+                )
+            except NackError:
+                pass
+        if not bypassable:
+            LOG.info("User does not have authority to bypass any points.")
+        return bypassable
 
-    async def _load_doors(self) -> None:
-        if not self._supports(CMD.DOOR_STATUS):
-            return
-        names = await self._load_names(
-            CMD.DOOR_TEXT,
-            CMD.REQUEST_CONFIGURED_DOORS,
-            "DOOR",
-            1,
-        )
-        self.doors = {id: Door(name) for id, name in names.items()}
+    async def _load_config_checksum(self) -> int | None:
+        if not self._supports(CMD.REQUEST_CONFIG_CHECKSUM):
+            return None
+        return BE_INT.int32(await self._send_command(CMD.REQUEST_CONFIG_CHECKSUM))
+
+    async def _sync_entities(self) -> bool:
+        """Sync areas, points, outputs and doors; return True if loaded config changed."""
+        specs = [
+            _EntitySpec(self.areas, Area, CMD.REQUEST_CONFIGURED_AREAS, CMD.AREA_TEXT),
+            _EntitySpec(self.points, Point, CMD.REQUEST_CONFIGURED_POINTS, CMD.POINT_TEXT),
+            _EntitySpec(self.outputs, Output, CMD.REQUEST_CONFIGURED_OUTPUTS, CMD.OUTPUT_TEXT, 1),
+        ]
+        if self._supports(CMD.DOOR_STATUS):
+            specs.append(
+                _EntitySpec(self.doors, Door, CMD.REQUEST_CONFIGURED_DOORS, CMD.DOOR_TEXT, 1)
+            )
+        async with self._entity_sync_lock:
+            checksum = await self._load_config_checksum()
+            # Re-read the checksum after fetching (seqlock, spec 3.11.6) so we never apply
+            # a torn snapshot if the panel is edited mid-sync.
+            while True:
+                if checksum is not None and checksum == self._config_checksum:
+                    return False
+                configured = {
+                    spec.factory: await self._load_entity_set(spec.config_cmd) for spec in specs
+                }
+                # Without a checksum, only added and removed entities are noticed.
+                if checksum is None and all(
+                    configured[spec.factory] == spec.entities.keys() for spec in specs
+                ):
+                    return False
+                names = {
+                    spec.factory: await self._load_names(spec, configured[spec.factory])
+                    for spec in specs
+                }
+                bypassable = await self._load_bypassable_ids(configured[Point])
+                if checksum is None:
+                    break
+                after = await self._load_config_checksum()
+                if after == checksum:
+                    break
+                LOG.debug(
+                    "Panel configuration changed during sync (%#x -> %#x), retrying",
+                    checksum,
+                    after,
+                )
+                checksum = after
+
+            # Apply only once we have a consistent snapshot, so a failed sync is retried in full.
+            first_load = self._config_checksum is None and not any(
+                spec.entities for spec in specs
+            )
+            changed = False
+            for spec in specs:
+                changed |= spec.apply(configured[spec.factory], names[spec.factory])
+            for id, point in self.points.items():
+                if point._bypassable != (id in bypassable):
+                    point._bypassable = id in bypassable
+                    changed = True
+            self._config_checksum = checksum
+        if changed and not first_load:
+            LOG.info("Panel configuration changed")
+            return True
+        return False
+
+    async def _sync_entities_and_status(self) -> None:
+        try:
+            if await self._sync_entities():
+                # Subscriptions only report changes, so new entities need their initial status.
+                try:
+                    await self._load_status()
+                finally:
+                    self.config_observer._notify()
+        except (asyncio.InvalidStateError, OSError, NackError) as err:
+            LOG.debug("Syncing the panel configuration failed: %r", err)
 
     async def _load_names_cf03(self, name_cmd: int, enabled_ids: set[int]) -> dict[int, str]:
         id = 0
@@ -829,22 +898,20 @@ class Panel:
             index += 8
         return ids
 
-    async def _load_names(
-        self, name_cmd: int, config_cmd: int, type: str, id_size: int = 2
-    ) -> dict[int, str]:
-        enabled_ids = await self._load_entity_set(config_cmd)
+    async def _load_names(self, spec: _EntitySpec, enabled_ids: set[int]) -> dict[int, str]:
         if not enabled_ids:
             return {}
-        supported_format = self._cmd_format(name_cmd)
+        supported_format = self._cmd_format(spec.name_cmd)
 
         if supported_format == 3:
-            return await self._load_names_cf03(name_cmd, enabled_ids)
+            return await self._load_names_cf03(spec.name_cmd, enabled_ids)
 
         if supported_format == 1:
-            return await self._load_names_cf01(name_cmd, enabled_ids, id_size)
+            return await self._load_names_cf01(spec.name_cmd, enabled_ids, spec.id_size)
 
         # And then if CF01 isn't available, we can just generate a list of names and return that
-        return {id: f"{type}{id}" for id in sorted(enabled_ids)}
+        prefix = spec.factory.__name__.upper()
+        return {id: f"{prefix}{id}" for id in sorted(enabled_ids)}
 
     async def _get_alarms_for_priority(
         self, priority: int, last_area: int | None = None, last_point: int | None = None
@@ -911,9 +978,12 @@ class Panel:
             response = await self._send_command(status_cmd, request)
             while response:
                 if id_size == 2:
-                    entities[BE_INT.int16(response)].status = response[2]
+                    id, status = BE_INT.int16(response), response[2]
                 else:
-                    entities[response[0]].status = response[1]
+                    id, status = response[0], response[1]
+                # The entity may have been removed by a configuration sync meanwhile.
+                if (entity := entities.get(id)) is not None:
+                    entity.status = status
                 response = response[id_size + 1 :]
 
     async def _load_bypassed_points(self) -> None:
@@ -983,7 +1053,7 @@ class Panel:
         data += SUBSCRIBE  # confidence / heartbeat
         data += SUBSCRIBE  # event mem
         data += SUBSCRIBE  # event log
-        data += IGNORE  # config change
+        data += SUBSCRIBE  # config change
         data += SUBSCRIBE  # area on/off
         data += SUBSCRIBE  # area ready
         data += SUBSCRIBE  # output status
@@ -995,11 +1065,22 @@ class Panel:
             data += IGNORE  # wireless learn mode state (unused)
         await self._send_command(CMD.SET_SUBSCRIPTION, data)
 
-    def _area_on_off_consumer(self, data: bytearray) -> int:
-        area_id = BE_INT.int16(data)
-        area_status = self.areas[area_id].status = data[2]
-        LOG.debug("Area %d: %s" % (area_id, AREA_STATUS.TEXT[area_status]))
-        return 3
+    def _config_change_consumer(self, data: bytearray) -> int:
+        # The overall configuration checksum, which changes with any programming change.
+        if BE_INT.int32(data) != self._config_checksum:
+            asyncio.create_task(self._sync_entities_and_status())
+        return 4
+
+    @staticmethod
+    def _entity_status_consumer(entities: Mapping[int, PanelEntity]) -> Callable[[bytearray], int]:
+        def consume(data: bytearray) -> int:
+            # Skip messages for unconfigured entities.
+            if (entity := entities.get(BE_INT.int16(data))) is not None:
+                entity.status = data[2]
+                LOG.debug("%s updated: %s", type(entity).__name__, entity)
+            return 3
+
+        return consume
 
     async def _delayed_load_history(self) -> None:
         # Some panels seem prone to dropping commands while disarming.
@@ -1032,22 +1113,6 @@ class Panel:
 
     def _output_status_finalizer(self) -> None:
         asyncio.create_task(self._load_output_status())
-
-    def _point_status_consumer(self, data: bytearray) -> int:
-        point_id = BE_INT.int16(data)
-        # Skip message if it is for an unconfigured point
-        if point_id in self.points:
-            self.points[point_id].status = data[2]
-            LOG.debug("Point updated: %s", self.points[point_id])
-        return 3
-
-    def _door_status_consumer(self, data: bytearray) -> int:
-        door_id = BE_INT.int16(data)
-        # Skip message if it is for an unconfigured door
-        if door_id in self.doors:
-            self.doors[door_id].status = data[2]
-            LOG.debug("Door updated: %s", self.doors[door_id])
-        return 3
 
     def _event_summary_consumer(self, data: bytearray) -> int:
         priority = data[0]
@@ -1084,11 +1149,12 @@ class Panel:
             0x00: (lambda data: 0, None),  # heartbeat
             0x01: (self._event_summary_consumer, None),
             0x02: (self._event_history_consumer, self._event_history_finalizer),
-            0x04: (self._area_on_off_consumer, self._area_on_off_finalizer),
+            0x03: (self._config_change_consumer, None),
+            0x04: (self._entity_status_consumer(self.areas), self._area_on_off_finalizer),
             0x05: (self._area_ready_consumer, None),
             0x06: (self._output_status_consumer, self._output_status_finalizer),
-            0x07: (self._point_status_consumer, None),
-            0x08: (self._door_status_consumer, None),
+            0x07: (self._entity_status_consumer(self.points), None),
+            0x08: (self._entity_status_consumer(self.doors), None),
             0x0A: (self._panel_status_consumer, None),
         }
         pos = 0
