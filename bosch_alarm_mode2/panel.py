@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import logging
 import ssl
@@ -1071,13 +1071,16 @@ class Panel:
             asyncio.create_task(self._sync_entities_and_status())
         return 4
 
-    def _area_on_off_consumer(self, data: bytearray) -> int:
-        area_id = BE_INT.int16(data)
-        # Skip message if it is for an unconfigured area
-        if area_id in self.areas:
-            area_status = self.areas[area_id].status = data[2]
-            LOG.debug("Area %d: %s" % (area_id, AREA_STATUS.TEXT[area_status]))
-        return 3
+    @staticmethod
+    def _entity_status_consumer(entities: Mapping[int, PanelEntity]) -> Callable[[bytearray], int]:
+        def consume(data: bytearray) -> int:
+            # Skip messages for unconfigured entities.
+            if (entity := entities.get(BE_INT.int16(data))) is not None:
+                entity.status = data[2]
+                LOG.debug("%s updated: %s", type(entity).__name__, entity)
+            return 3
+
+        return consume
 
     async def _delayed_load_history(self) -> None:
         # Some panels seem prone to dropping commands while disarming.
@@ -1110,22 +1113,6 @@ class Panel:
 
     def _output_status_finalizer(self) -> None:
         asyncio.create_task(self._load_output_status())
-
-    def _point_status_consumer(self, data: bytearray) -> int:
-        point_id = BE_INT.int16(data)
-        # Skip message if it is for an unconfigured point
-        if point_id in self.points:
-            self.points[point_id].status = data[2]
-            LOG.debug("Point updated: %s", self.points[point_id])
-        return 3
-
-    def _door_status_consumer(self, data: bytearray) -> int:
-        door_id = BE_INT.int16(data)
-        # Skip message if it is for an unconfigured door
-        if door_id in self.doors:
-            self.doors[door_id].status = data[2]
-            LOG.debug("Door updated: %s", self.doors[door_id])
-        return 3
 
     def _event_summary_consumer(self, data: bytearray) -> int:
         priority = data[0]
@@ -1163,11 +1150,11 @@ class Panel:
             0x01: (self._event_summary_consumer, None),
             0x02: (self._event_history_consumer, self._event_history_finalizer),
             0x03: (self._config_change_consumer, None),
-            0x04: (self._area_on_off_consumer, self._area_on_off_finalizer),
+            0x04: (self._entity_status_consumer(self.areas), self._area_on_off_finalizer),
             0x05: (self._area_ready_consumer, None),
             0x06: (self._output_status_consumer, self._output_status_finalizer),
-            0x07: (self._point_status_consumer, None),
-            0x08: (self._door_status_consumer, None),
+            0x07: (self._entity_status_consumer(self.points), None),
+            0x08: (self._entity_status_consumer(self.doors), None),
             0x0A: (self._panel_status_consumer, None),
         }
         pos = 0
