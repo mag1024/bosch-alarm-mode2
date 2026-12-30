@@ -234,9 +234,19 @@ class _EntitySpec:
     name_cmd: int
     id_size: int = 2
 
-    @property
-    def label(self) -> str:
-        return self.factory.__name__.upper()
+    def apply(self, configured: set[int], names: dict[int, str]) -> bool:
+        changed = False
+        for id in self.entities.keys() - configured:
+            del self.entities[id]
+            changed = True
+        for id, name in names.items():
+            if (entity := self.entities.get(id)) is None:
+                self.entities[id] = self.factory(name)
+                changed = True
+            elif entity.name != name:
+                entity.name = name
+                changed = True
+        return changed
 
 
 class Panel:
@@ -765,7 +775,9 @@ class Panel:
             LOG.info("User does not have authority to bypass any points.")
         return bypassable
 
-    async def _load_config_checksum(self) -> int:
+    async def _load_config_checksum(self) -> int | None:
+        if not self._supports(CMD.REQUEST_CONFIG_CHECKSUM):
+            return None
         return BE_INT.int32(await self._send_command(CMD.REQUEST_CONFIG_CHECKSUM))
 
     async def _sync_entities(self) -> bool:
@@ -780,31 +792,25 @@ class Panel:
                 _EntitySpec(self.doors, Door, CMD.REQUEST_CONFIGURED_DOORS, CMD.DOOR_TEXT, 1)
             )
         async with self._entity_sync_lock:
-            checksum = (
-                await self._load_config_checksum()
-                if self._supports(CMD.REQUEST_CONFIG_CHECKSUM)
-                else None
-            )
+            checksum = await self._load_config_checksum()
             # Re-read the checksum after fetching (seqlock, spec 3.11.6) so we never apply
             # a torn snapshot if the panel is edited mid-sync.
             while True:
                 if checksum is not None and checksum == self._config_checksum:
                     return False
                 configured = {
-                    spec.label: await self._load_entity_set(spec.config_cmd) for spec in specs
+                    spec.factory: await self._load_entity_set(spec.config_cmd) for spec in specs
                 }
                 # Without a checksum, only added and removed entities are noticed.
                 if checksum is None and all(
-                    configured[spec.label] == spec.entities.keys() for spec in specs
+                    configured[spec.factory] == spec.entities.keys() for spec in specs
                 ):
                     return False
                 names = {
-                    spec.label: await self._load_names(
-                        spec.name_cmd, configured[spec.label], spec.label, spec.id_size
-                    )
+                    spec.factory: await self._load_names(spec, configured[spec.factory])
                     for spec in specs
                 }
-                bypassable = await self._load_bypassable_ids(configured["POINT"])
+                bypassable = await self._load_bypassable_ids(configured[Point])
                 if checksum is None:
                     break
                 after = await self._load_config_checksum()
@@ -823,16 +829,7 @@ class Panel:
             )
             changed = False
             for spec in specs:
-                for id in spec.entities.keys() - configured[spec.label]:
-                    del spec.entities[id]
-                    changed = True
-                for id, name in names[spec.label].items():
-                    if id not in spec.entities:
-                        spec.entities[id] = spec.factory(name)
-                        changed = True
-                    elif spec.entities[id].name != name:
-                        spec.entities[id].name = name
-                        changed = True
+                changed |= spec.apply(configured[spec.factory], names[spec.factory])
             for id, point in self.points.items():
                 if point._bypassable != (id in bypassable):
                     point._bypassable = id in bypassable
@@ -901,21 +898,20 @@ class Panel:
             index += 8
         return ids
 
-    async def _load_names(
-        self, name_cmd: int, enabled_ids: set[int], type: str, id_size: int = 2
-    ) -> dict[int, str]:
+    async def _load_names(self, spec: _EntitySpec, enabled_ids: set[int]) -> dict[int, str]:
         if not enabled_ids:
             return {}
-        supported_format = self._cmd_format(name_cmd)
+        supported_format = self._cmd_format(spec.name_cmd)
 
         if supported_format == 3:
-            return await self._load_names_cf03(name_cmd, enabled_ids)
+            return await self._load_names_cf03(spec.name_cmd, enabled_ids)
 
         if supported_format == 1:
-            return await self._load_names_cf01(name_cmd, enabled_ids, id_size)
+            return await self._load_names_cf01(spec.name_cmd, enabled_ids, spec.id_size)
 
         # And then if CF01 isn't available, we can just generate a list of names and return that
-        return {id: f"{type}{id}" for id in sorted(enabled_ids)}
+        prefix = spec.factory.__name__.upper()
+        return {id: f"{prefix}{id}" for id in sorted(enabled_ids)}
 
     async def _get_alarms_for_priority(
         self, priority: int, last_area: int | None = None, last_point: int | None = None
